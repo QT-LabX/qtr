@@ -69,13 +69,11 @@ pub fn home_dir() -> Option<PathBuf> {
 pub fn state_base_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            return PathBuf::from(local);
-        }
-        if let Some(home) = home_dir() {
-            return home.join(".local").join("state");
-        }
-        return std::env::temp_dir();
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join(".local").join("state")))
+            .unwrap_or_else(std::env::temp_dir)
     }
     #[cfg(not(windows))]
     {

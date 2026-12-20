@@ -1,3 +1,6 @@
+// The raw-TTY palette helpers are Unix-only; non-Unix builds use the plain line-input fallback.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::io::{self, Write};

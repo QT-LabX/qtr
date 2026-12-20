@@ -262,9 +262,13 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
             _ => codex_cfg.model = lm.clone(),
         }
     } else if let Some(ref lm) = prefs.lead_model {
+        // `lead_model` is a single shared pref slot: never leak an AGY/Gemini model into Codex
+        // (or a GPT model into AGY-Lead) after the user switches engines.
         match engine_mode {
-            EngineMode::AgySolo => agy_lead_cfg.model = lm.clone(),
-            _ => codex_cfg.model = lm.clone(),
+            EngineMode::AgySolo if !is_openai_model_id(lm) => agy_lead_cfg.model = lm.clone(),
+            EngineMode::AgySolo => {}
+            _ if is_openai_model_id(lm) => codex_cfg.model = lm.clone(),
+            _ => {}
         }
     }
     if let Some(ref le) = base_args.lead_effort {
@@ -3118,8 +3122,21 @@ fn lead_model_choices(
             }
         }
         _ => {
-            push_unique(&mut out, &codex_cfg.model);
-            for m in ["gpt-6.1-terra", "gpt-6.2-sol"] {
+            if !codex_cfg.model.to_ascii_lowercase().starts_with("gemini-") {
+                push_unique(&mut out, &codex_cfg.model);
+            }
+            for m in [
+                "gpt-6.1-terra",
+                "gpt-6.2-sol",
+                "gpt-5.4",
+                "gpt-5.3-codex",
+                "gpt-5.2-codex",
+                "gpt-5.1-codex",
+                "gpt-5-codex",
+                "gpt-5",
+                "o3",
+                "o4-mini",
+            ] {
                 push_unique(&mut out, m);
             }
         }
@@ -3158,6 +3175,17 @@ fn build_hint_context(
         lead_models: lead_model_choices(engine_mode, codex_cfg, agy_lead_cfg, discovered_agy),
         dev_models: dev_model_choices(agy_cfg, discovered_agy),
     }
+}
+
+/// True for OpenAI / ChatGPT model ids (`gpt-*`, `o3`, `o4-*`, `codex-*`) that only Codex can run.
+fn is_openai_model_id(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("gpt-")
+        || m.starts_with("codex-")
+        || m == "o3"
+        || m.starts_with("o3-")
+        || m.starts_with("o4-")
+        || m == "o1"
 }
 
 fn apply_lead_model(

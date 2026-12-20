@@ -1,6 +1,6 @@
 [package]
 name = "qtlabx-relay"
-version = "0.6.2"
+version = "0.6.4"
 edition = "2024"
 description = "Rust multi-engine AI CLI coordinator (Codex, AGY, Claude, Gemini) with sandboxed sub-agents, BM25 memory, skill packs, and dev server supervision."
 license = "MIT"

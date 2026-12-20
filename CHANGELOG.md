@@ -2,6 +2,20 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.6.4] — 2026-12-20
+
+### Fixed
+- **Model leak across engines (`src/shell.rs`):** A saved lead model from one provider (e.g. `gemini-helium` from AGY-Lead) was applied to Codex, showing `CODEX · gemini-helium`. Startup now applies a saved lead model only if it matches the active engine (OpenAI ids → Codex, others → AGY-Lead).
+- **Non-Unix build hygiene (`src/prompt.rs`, `src/platform.rs`):** Silenced Unix-only dead-code/unused-import warnings on Windows and removed a `needless_return` risk.
+
+### Added
+- **`docs/AUDIT-AND-ROADMAP.md`:** Internal audit (findings with severities) and a 33-item futuristic feature roadmap with sequencing.
+
+## [0.6.3] — 2026-12-20
+
+### Added / Fixed
+- **ChatGPT / OpenAI Codex model list (`src/shell.rs`):** Expanded Codex Lead model picker choices to include `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-5.4`, `gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5.1-codex`, `gpt-5-codex`, `gpt-5`, `o3`, and `o4-mini`, and stopped stale `gemini-*` values from showing at the top of the Codex list.
+
 ## [0.6.2] — 2026-12-20
 
 ### Fixed
