@@ -2,6 +2,20 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.7.0] — 2026-12-20
+
+Phase 1 of `docs/AUDIT-AND-ROADMAP.md` (stabilize).
+
+### Added
+- **Stale-lock detection (B-03):** Worktree lock errors now report whether the holder PID is running or stale. Locks are still **never** auto-deleted by a run (fail-closed invariant preserved).
+- **`qtr doctor --fix` (F-18):** Reclaims only locks whose recorded PID is confirmed dead (live/unknown locks are preserved) and backs up an unreadable `preferences.toml` to `.bak`. `qtr doctor` now shows per-lock liveness.
+- **`qtr completions <bash|zsh|fish|powershell>` (F-17):** Prints shell completion scripts.
+- **Supply-chain checks (C-06):** `.github/workflows/security.yml` (`cargo audit` + `cargo deny`, weekly), `deny.toml`, and Dependabot for Cargo + GitHub Actions.
+- **MSRV (C-07):** `rust-version = "1.88"` plus an MSRV CI job.
+
+### Changed
+- **Per-provider Lead model prefs (B-02):** `preferences.toml` now stores `lead_models` per provider (`codex` / `agy`); the legacy shared `lead_model` is only used as a family-checked fallback.
+
 ## [0.6.4] — 2026-12-20
 
 ### Fixed

@@ -309,6 +309,10 @@ pub struct EnginePreferences {
     pub max_parallel_subagents: Option<usize>,
     #[serde(default)]
     pub session_access: Option<SessionAccess>,
+    /// Per-provider Lead model memory (`codex` / `agy`) so switching engines never leaks a model
+    /// id from one provider into another. `lead_model` stays as a legacy fallback.
+    #[serde(default)]
+    pub lead_models: std::collections::BTreeMap<String, String>,
 }
 
 impl EnginePreferences {

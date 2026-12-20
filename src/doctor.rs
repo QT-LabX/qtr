@@ -180,24 +180,56 @@ pub fn run_doctor(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
         }),
     }
 
-    // 3. Stale lockfiles
-    let stale_locks = find_lockfiles(&state_dir);
-    if stale_locks.is_empty() {
+    // 3. Worktree locks (with PID liveness) + optional `--fix` reclaim of confirmed-stale locks
+    if args.fix {
+        for (path, pid) in crate::state::reclaim_stale_locks(&state_dir) {
+            rows.push(DoctorRow {
+                level: DoctorLevel::Ok,
+                area: "fix: stale lock".to_string(),
+                detail: format!(
+                    "removed {} (holder pid {pid} was not running)",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("lock")
+                ),
+            });
+        }
+        if let Some(row) = repair_corrupt_preferences(&state_dir) {
+            rows.push(row);
+        }
+    }
+    let locks = crate::state::list_locks(&state_dir);
+    if locks.is_empty() {
         rows.push(DoctorRow {
             level: DoctorLevel::Ok,
             area: "worktree lock".to_string(),
             detail: "no active/stale locks".to_string(),
         });
     } else {
-        rows.push(DoctorRow {
-            level: DoctorLevel::Warn,
-            area: "worktree lock".to_string(),
-            detail: format!(
-                "{} lockfile(s) present: {}",
-                stale_locks.len(),
-                stale_locks.join(", ")
-            ),
-        });
+        for (path, verdict, pid) in locks {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("lock")
+                .to_string();
+            let (level, detail) = match (verdict, pid) {
+                (crate::state::LockVerdict::Live, Some(p)) => (
+                    DoctorLevel::Warn,
+                    format!("{name}: held by running pid {p} (another qtr run is active)"),
+                ),
+                (crate::state::LockVerdict::Stale, Some(p)) => (
+                    DoctorLevel::Warn,
+                    format!("{name}: STALE (pid {p} not running) — run `qtr doctor --fix`"),
+                ),
+                _ => (
+                    DoctorLevel::Warn,
+                    format!("{name}: holder unknown — inspect manually before removing"),
+                ),
+            };
+            rows.push(DoctorRow {
+                level,
+                area: "worktree lock".to_string(),
+                detail,
+            });
+        }
     }
 
     // 4. Settings files validation
@@ -365,15 +397,29 @@ pub fn run_doctor(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
     Ok(())
 }
 
-fn find_lockfiles(state_dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(state_dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.starts_with("worktree-") && n.ends_with(".lock"))
-        .collect()
+/// With `--fix`: moves an unparsable `preferences.toml` aside to `.bak` so qtr starts clean.
+fn repair_corrupt_preferences(state_dir: &Path) -> Option<DoctorRow> {
+    let path = state_dir.join("preferences.toml");
+    let raw = fs::read_to_string(&path).ok()?;
+    if toml::from_str::<crate::config::EnginePreferences>(&raw).is_ok() {
+        return None;
+    }
+    let backup = state_dir.join("preferences.toml.bak");
+    let moved = fs::rename(&path, &backup).is_ok();
+    Some(DoctorRow {
+        level: if moved {
+            DoctorLevel::Ok
+        } else {
+            DoctorLevel::Fail
+        },
+        area: "fix: preferences".to_string(),
+        detail: if moved {
+            "preferences.toml was unreadable; backed up to preferences.toml.bak and reset"
+                .to_string()
+        } else {
+            "preferences.toml is unreadable and could not be backed up".to_string()
+        },
+    })
 }
 
 fn check_settings_file(label: &str, path: &Path) -> DoctorRow {

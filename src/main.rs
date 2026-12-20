@@ -1,5 +1,6 @@
 mod chat;
 mod cli;
+mod completions;
 mod config;
 mod detect;
 mod doctor;
@@ -66,6 +67,7 @@ fn main() -> ExitCode {
         Command::Diff => run_diff_command(&args, ui),
         Command::Rollback => run_rollback_command(&args, ui),
         Command::Update => update::run_update_command(&args, ui),
+        Command::Completions => completions::run_completions(args.completion_shell.as_deref()),
         Command::Run => run_command(&args, ui),
     };
 

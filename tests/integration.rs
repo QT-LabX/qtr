@@ -3546,3 +3546,109 @@ fi
         "general-qa should get 0 skill tokens: {qa_p}"
     );
 }
+
+fn dead_pid() -> u32 {
+    let mut child = Command::new("true").spawn().expect("spawn true");
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+fn worktree_lock_path(env: &TestEnv) -> PathBuf {
+    let canonical = fs::canonicalize(&env.repo).unwrap();
+    let mut hasher = DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    env.state
+        .join(format!("worktree-{:016x}.lock", hasher.finish()))
+}
+
+#[test]
+fn blocked_run_reports_stale_lock_holder_and_keeps_lock() {
+    let env = TestEnv::new("stale-lock-msg");
+    let marker = env.root.join("called.marker");
+    let codex = standard_fake_codex(&env, &marker, "ACCEPT", "null", 10);
+    let agy = standard_fake_agy(&env, &marker, "hello world");
+    let cfg = env.write_config(&codex, &agy, "");
+
+    fs::create_dir_all(&env.state).unwrap();
+    let lock_path = worktree_lock_path(&env);
+    let pid = dead_pid();
+    fs::write(&lock_path, format!("pid={pid}\n")).unwrap();
+
+    let out = env.run_runner(&["--config", cfg.to_str().unwrap(), "--execute"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "stderr: {stderr}");
+    assert!(stderr.contains("not running (stale)"), "stderr: {stderr}");
+    assert!(stderr.contains("qtr doctor --fix"), "stderr: {stderr}");
+    assert!(
+        lock_path.exists(),
+        "a blocked run must never delete the lock"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn doctor_fix_reclaims_only_confirmed_stale_locks() {
+    let env = TestEnv::new("doctor-fix");
+    let agy = env.write_script(
+        "fix-agy",
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--version\" ]; then echo '1.6.1'; exit 0; fi\necho '{}'\n",
+    );
+    fs::create_dir_all(&env.state).unwrap();
+    let stale = env.state.join("worktree-00000000000000aa.lock");
+    let live = env.state.join("worktree-00000000000000bb.lock");
+    fs::write(&stale, format!("pid={}\n", dead_pid())).unwrap();
+    fs::write(&live, format!("pid={}\n", std::process::id())).unwrap();
+
+    let base = |fix: bool| {
+        let mut args = vec![
+            "doctor",
+            "--worktree",
+            env.repo.to_str().unwrap(),
+            "--state-dir",
+            env.state.to_str().unwrap(),
+            "--engine",
+            "agy-solo",
+            "--codex-bin",
+            "/nonexistent/codex",
+            "--agy-bin",
+            agy.to_str().unwrap(),
+            "--no-color",
+        ];
+        if fix {
+            args.push("--fix");
+        }
+        env.run_runner(&args)
+    };
+
+    let report = base(false);
+    let text = String::from_utf8_lossy(&report.stdout);
+    assert!(text.contains("STALE"), "doctor output: {text}");
+    assert!(
+        stale.exists() && live.exists(),
+        "plain doctor must not delete anything"
+    );
+
+    let fixed = base(true);
+    let text = String::from_utf8_lossy(&fixed.stdout);
+    assert!(text.contains("removed"), "doctor --fix output: {text}");
+    assert!(!stale.exists(), "stale lock should be reclaimed");
+    assert!(
+        live.exists(),
+        "lock held by a running pid must be preserved"
+    );
+}
+
+#[test]
+fn completions_subcommand_prints_scripts_and_rejects_unknown_shell() {
+    let env = TestEnv::new("completions");
+    let bash = env.run_runner(&["completions", "bash"]);
+    assert!(bash.status.success());
+    let text = String::from_utf8_lossy(&bash.stdout);
+    assert!(text.contains("complete -F _qtr qtr"), "bash: {text}");
+    assert!(text.contains("--fix"));
+
+    let bad = env.run_runner(&["completions", "tcsh"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown shell"));
+}

@@ -15,6 +15,7 @@ pub enum Command {
     Diff,
     Rollback,
     Update,
+    Completions,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,8 @@ pub struct CliArgs {
     pub qa_gate: bool,
     pub fail_fast: bool,
     pub no_color: bool,
+    pub fix: bool,
+    pub completion_shell: Option<String>,
     pub version: bool,
     pub help: bool,
 }
@@ -102,6 +105,8 @@ impl Default for CliArgs {
             qa_gate: false,
             fail_fast: false,
             no_color: false,
+            fix: false,
+            completion_shell: None,
             version: false,
             help: false,
         }
@@ -173,6 +178,14 @@ impl CliArgs {
                     out.command = Command::Update;
                     raw_args.remove(0);
                     explicit_subcommand = true;
+                }
+                "completions" => {
+                    out.command = Command::Completions;
+                    raw_args.remove(0);
+                    explicit_subcommand = true;
+                    if raw_args.first().is_some_and(|a| !a.starts_with('-')) {
+                        out.completion_shell = Some(raw_args.remove(0));
+                    }
                 }
                 _ => {}
             }
@@ -268,6 +281,7 @@ impl CliArgs {
                 "--qa-gate" => out.qa_gate = true,
                 "--fail-fast" => out.fail_fast = true,
                 "--no-color" => out.no_color = true,
+                "--fix" => out.fix = true,
                 other => {
                     return Err(RunnerError::new(
                         StopKind::ConfigError,
@@ -321,11 +335,12 @@ USAGE:
   qtr run      [--config FILE] [--worktree DIR] [--branch NAME] [--engine MODE] [--max-milestones N] [--execute]
   qtr status   [--worktree DIR] [--state-dir DIR]
   qtr limits   [--config FILE] [--worktree DIR] [--state-dir DIR] [--execute]
-  qtr doctor   [--config FILE] [--worktree DIR] [--state-dir DIR] [--engine MODE] [--execute]
+  qtr doctor   [--config FILE] [--worktree DIR] [--state-dir DIR] [--engine MODE] [--execute] [--fix]
   qtr report   [--config FILE] [--worktree DIR] [--state-dir DIR] [--out FILE]
   qtr diff     [--worktree DIR] [--ref GIT_REF]
   qtr rollback [--worktree DIR] [--ref GIT_REF] [--execute]
   qtr update                              (check latest GitHub Release & show update commands)
+  qtr completions <bash|zsh|fish|powershell>   (print a shell completion script)
   qtr --config <FILE> [OPTIONS]   (backward-compatible alias for `run`)
 
 DEFAULT BEHAVIOR:
@@ -368,6 +383,7 @@ COMMON OPTIONS:
   --parallel-checks      Run independent read-only check groups concurrently
   --qa-gate              Run one fresh read-only AGY QA diff review before Lead review
   --fail-fast            Stop remaining checks on first failure during inner test loop
+  --fix                  With `doctor`: reclaim confirmed-stale locks & repair unreadable prefs
   --no-color             Disable ANSI terminal colors
   -V, --version          Print version and exit
   -h, --help             Print this help text

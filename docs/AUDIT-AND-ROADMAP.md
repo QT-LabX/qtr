@@ -1,6 +1,6 @@
 # QTR — Project Audit & Future Roadmap
 
-> **Scope & honesty note.** This is an *internal engineering audit* of `qtr` (`qtlabx-relay`) at **v0.6.4**, based on direct source inspection, repo metrics, and the local verification suite (`cargo fmt`, `clippy -D warnings`, `cargo test`, release build). It is **not** an independent third-party security audit or penetration test. Items marked **[unverified]** could not be confirmed on this machine (Linux/Fedora only).
+> **Scope & honesty note.** This is an *internal engineering audit* of `qtr` (`qtlabx-relay`) at **v0.6.4** (Phase 1 status updated for **v0.7.0**), based on direct source inspection, repo metrics, and the local verification suite (`cargo fmt`, `clippy -D warnings`, `cargo test`, release build). It is **not** an independent third-party security audit or penetration test. Items marked **[unverified]** could not be confirmed on this machine (Linux/Fedora only).
 
 ---
 
@@ -24,6 +24,17 @@
 - Fail-closed worktree lock, scope verification via `git status --porcelain=v1 -z`.
 - Local BM25 memory with a hard token cap and zero extra LLM calls.
 - Update checker is opt-out, cached 24h, and never replaces the binary.
+
+### Phase 1 status (v0.7.0)
+| ID | Status |
+| :--- | :--- |
+| B-02 per-provider prefs | **Done** — `lead_models` per provider; legacy slot is family-checked |
+| B-03 stale locks | **Done** — liveness reported; reclaimed only via explicit `qtr doctor --fix` (runs never auto-delete) |
+| C-06 audit/deny | **Added** (`security.yml`, `deny.toml`, Dependabot) — **[unverified]** until first CI run |
+| C-07 MSRV | **Declared** `1.88` + CI job — **[unverified]**: 1.88 toolchain not installed locally |
+| F-17 completions | **Done** |
+| F-18 `doctor --fix` | **Done** (stale locks + corrupt prefs) |
+| B-01 first macOS/Windows CI run | **Pending** — needs a push |
 
 ---
 

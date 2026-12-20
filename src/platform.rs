@@ -225,6 +225,32 @@ pub fn powershell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Reports whether a process id is alive. `None` means "cannot tell" (e.g. native Windows,
+/// where we deliberately avoid guessing) so callers must fail closed.
+pub fn process_alive(pid: u32) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return None;
+        }
+        // SAFETY: `kill(pid, 0)` performs only existence/permission checks and sends no signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return Some(true);
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(code) if code == libc::ESRCH => Some(false),
+            Some(code) if code == libc::EPERM => Some(true),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Terminates a child process and its descendants cleanly on the current OS.
 pub fn terminate_child_tree(child: &mut std::process::Child, graceful_ms: u64) {
     #[cfg(unix)]

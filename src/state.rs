@@ -463,6 +463,72 @@ impl MilestoneLedger {
     }
 }
 
+/// Liveness verdict for a worktree lock file, derived from its recorded `pid=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockVerdict {
+    /// The recorded process is running: the lock is genuinely held.
+    Live,
+    /// The recorded process no longer exists: the lock is safe to reclaim.
+    Stale,
+    /// Missing/unparsable pid or platform cannot tell: never reclaim automatically.
+    Unknown,
+}
+
+/// Parses `pid=<n>` from a lock file body.
+pub fn parse_lock_pid(body: &str) -> Option<u32> {
+    body.lines()
+        .find_map(|l| l.trim().strip_prefix("pid="))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+pub fn lock_verdict(path: &Path) -> (LockVerdict, Option<u32>) {
+    let pid = fs::read_to_string(path)
+        .ok()
+        .and_then(|b| parse_lock_pid(&b));
+    let verdict = match pid.and_then(crate::platform::process_alive) {
+        Some(true) => LockVerdict::Live,
+        Some(false) => LockVerdict::Stale,
+        None => LockVerdict::Unknown,
+    };
+    (verdict, pid)
+}
+
+/// Lists `worktree-*.lock` files in `state_dir` with their liveness verdicts.
+pub fn list_locks(state_dir: &Path) -> Vec<(PathBuf, LockVerdict, Option<u32>)> {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(PathBuf, LockVerdict, Option<u32>)> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("worktree-") && n.ends_with(".lock"))
+        })
+        .map(|p| {
+            let (v, pid) = lock_verdict(&p);
+            (p, v, pid)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Removes only locks whose recorded process is confirmed dead. Never touches live/unknown locks.
+pub fn reclaim_stale_locks(state_dir: &Path) -> Vec<(PathBuf, u32)> {
+    let mut removed = Vec::new();
+    for (path, verdict, pid) in list_locks(state_dir) {
+        if verdict == LockVerdict::Stale
+            && let Some(pid) = pid
+            && fs::remove_file(&path).is_ok()
+        {
+            removed.push((path, pid));
+        }
+    }
+    removed
+}
+
 pub struct WorktreeLock {
     path: PathBuf,
     _file: File,
@@ -487,10 +553,21 @@ impl WorktreeLock {
 
         let mut file = open_private_create_new(&lock_path).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    let (verdict, pid) = lock_verdict(&lock_path);
+                    let hint = match (verdict, pid) {
+                        (LockVerdict::Stale, Some(p)) => format!(
+                            "holder pid {p} is not running (stale) — run `qtr doctor --fix` to reclaim it"
+                        ),
+                        (LockVerdict::Live, Some(p)) => {
+                            format!("holder pid {p} is still running")
+                        }
+                        _ => "holder liveness unknown — inspect and remove manually only if stale"
+                            .to_string(),
+                    };
                     RunnerError::new(
                         StopKind::LockHeld,
                         format!(
-                            "another run holds lock {} for worktree {} (inspect and remove manually only if stale)",
+                            "another run holds lock {} for worktree {} ({hint})",
                             lock_path.display(),
                             canonical.display()
                         ),

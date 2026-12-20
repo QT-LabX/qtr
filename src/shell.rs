@@ -261,14 +261,10 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
             EngineMode::AgySolo => agy_lead_cfg.model = lm.clone(),
             _ => codex_cfg.model = lm.clone(),
         }
-    } else if let Some(ref lm) = prefs.lead_model {
-        // `lead_model` is a single shared pref slot: never leak an AGY/Gemini model into Codex
-        // (or a GPT model into AGY-Lead) after the user switches engines.
+    } else if let Some(lm) = saved_lead_model_for(&prefs, engine_mode) {
         match engine_mode {
-            EngineMode::AgySolo if !is_openai_model_id(lm) => agy_lead_cfg.model = lm.clone(),
-            EngineMode::AgySolo => {}
-            _ if is_openai_model_id(lm) => codex_cfg.model = lm.clone(),
-            _ => {}
+            EngineMode::AgySolo => agy_lead_cfg.model = lm,
+            _ => codex_cfg.model = lm,
         }
     }
     if let Some(ref le) = base_args.lead_effort {
@@ -3177,6 +3173,26 @@ fn build_hint_context(
     }
 }
 
+/// Pref key for the Lead model slot of an engine mode (`agy` for AGY-Solo, otherwise `codex`).
+fn lead_pref_key(engine_mode: EngineMode) -> &'static str {
+    match engine_mode {
+        EngineMode::AgySolo => "agy",
+        _ => "codex",
+    }
+}
+
+/// Resolves the saved Lead model for the active engine: the per-provider entry first, then the
+/// legacy shared `lead_model` only if its family matches the active provider.
+fn saved_lead_model_for(prefs: &EnginePreferences, engine_mode: EngineMode) -> Option<String> {
+    let key = lead_pref_key(engine_mode);
+    prefs.lead_models.get(key).cloned().or_else(|| {
+        prefs
+            .lead_model
+            .clone()
+            .filter(|m| is_openai_model_id(m) == (key == "codex"))
+    })
+}
+
 /// True for OpenAI / ChatGPT model ids (`gpt-*`, `o3`, `o4-*`, `codex-*`) that only Codex can run.
 fn is_openai_model_id(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
@@ -3214,6 +3230,9 @@ fn apply_lead_model(
         }
     }
     prefs.lead_model = Some(model.to_string());
+    prefs
+        .lead_models
+        .insert(lead_pref_key(engine_mode).to_string(), model.to_string());
     let _ = prefs.save(state_dir);
 }
 
@@ -5421,5 +5440,63 @@ fn confirm_and_install_skill(
             true,
         ),
         Err(e) => println!("  {} {}", ui.red("✕"), e),
+    }
+}
+
+#[cfg(test)]
+mod pref_tests {
+    use super::*;
+
+    #[test]
+    fn lead_model_prefs_never_leak_between_providers() {
+        assert!(is_openai_model_id("gpt-5.4"));
+        assert!(is_openai_model_id("o4-mini"));
+        assert!(!is_openai_model_id("gemini-helium"));
+
+        // Legacy shared slot holding a Gemini model must not reach Codex...
+        let legacy = EnginePreferences {
+            lead_model: Some("gemini-helium".to_string()),
+            ..EnginePreferences::default()
+        };
+        assert_eq!(saved_lead_model_for(&legacy, EngineMode::Dual), None);
+        // ...but is still valid for AGY-Solo.
+        assert_eq!(
+            saved_lead_model_for(&legacy, EngineMode::AgySolo).as_deref(),
+            Some("gemini-helium")
+        );
+
+        // Per-provider entries win and stay independent.
+        let mut both = EnginePreferences::default();
+        both.lead_models
+            .insert("codex".to_string(), "gpt-5.4".to_string());
+        both.lead_models
+            .insert("agy".to_string(), "gemini-neon".to_string());
+        assert_eq!(
+            saved_lead_model_for(&both, EngineMode::Dual).as_deref(),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            saved_lead_model_for(&both, EngineMode::AgySolo).as_deref(),
+            Some("gemini-neon")
+        );
+    }
+
+    #[test]
+    fn preferences_with_per_provider_models_round_trip_through_toml() {
+        let dir = std::env::temp_dir().join(format!("qtr-prefs-rt-{}", std::process::id()));
+        let mut prefs = EnginePreferences {
+            lead_model: Some("gpt-5.4".to_string()),
+            ..EnginePreferences::default()
+        };
+        prefs
+            .lead_models
+            .insert("codex".to_string(), "gpt-5.4".to_string());
+        prefs.save(&dir).unwrap();
+        let loaded = EnginePreferences::load(&dir).expect("prefs reload");
+        assert_eq!(
+            loaded.lead_models.get("codex").map(String::as_str),
+            Some("gpt-5.4")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
