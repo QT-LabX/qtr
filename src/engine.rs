@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
@@ -75,6 +75,8 @@ pub struct LeadRequest<'a> {
     /// Optional Lead-only conversation ID (NEVER pass a Dev conversation ID here).
     pub lead_conversation_id: Option<&'a str>,
     pub model_override: Option<&'a str>,
+    /// Validated staged image paths (passed natively via `--image` to Codex).
+    pub images: &'a [PathBuf],
     pub timeout: Duration,
     pub initial_activity: &'a str,
 }
@@ -215,13 +217,17 @@ impl LeadEngine {
             gemini: self.gemini.clone(),
             milestones: Vec::new(),
         };
-        let args = build_codex_args(
+        let mut args = build_codex_args(
             &tmp_cfg,
             &model,
             req.worktree,
             req.schema_path,
             last_msg_path,
         );
+        for img in req.images {
+            args.push("--image".to_string());
+            args.push(img.display().to_string());
+        }
 
         let out = run_command_live(
             &self.codex.bin,
@@ -272,7 +278,7 @@ impl LeadEngine {
         }
 
         let model = self.active_model(req.model_override);
-        let args = build_agy_lead_args(
+        let mut args = build_agy_lead_args(
             &self.agy_lead,
             &model,
             req.worktree,
@@ -281,6 +287,22 @@ impl LeadEngine {
             req.lead_conversation_id,
             req.timeout,
         );
+        // Allow sandboxed AGY Lead read-only access to the staged `<state_dir>/attachments/` dir.
+        let mut added_dirs = std::collections::BTreeSet::new();
+        for img in req.images {
+            if let Some(parent) = img.parent()
+                && added_dirs.insert(parent.to_path_buf())
+            {
+                let p_str = parent.display().to_string();
+                if let Some(pos) = args.iter().position(|a| a.starts_with("--print=")) {
+                    args.insert(pos, p_str);
+                    args.insert(pos, "--add-dir".to_string());
+                } else {
+                    args.push("--add-dir".to_string());
+                    args.push(p_str);
+                }
+            }
+        }
 
         let out = run_command_live(
             &self.agy_lead.bin,

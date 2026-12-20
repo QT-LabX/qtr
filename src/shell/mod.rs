@@ -425,6 +425,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
     println!();
 
     let mut input_history: Vec<String> = load_input_history(&state_dir);
+    let mut pending_images: Vec<crate::images::AttachedImage> = Vec::new();
     let mut verify_snapshot: Option<String> = None;
     let mut service_mgr = ServiceManager::new(&worktree, &state_dir);
 
@@ -449,6 +450,9 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
         if active_svcs > 0 {
             pill_parts.push(format!("{active_svcs} srv"));
         }
+        if !pending_images.is_empty() {
+            pill_parts.push(format!("{} img", pending_images.len()));
+        }
         let eng_pill = pill_parts.join(" · ");
         let prompt_str = ui.prompt_prefix_with_context(
             live,
@@ -466,6 +470,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
         let line = match read_line_with_hints(&prompt_str, &hint_ctx, &input_history, ui)? {
             LineInput::Line(s) => s,
             LineInput::Eof => {
+                crate::images::clear_staged_images(&mut pending_images);
                 if !repo_memory.is_empty() {
                     let _ = repo_memory.save(&state_dir);
                 }
@@ -497,6 +502,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
 
             match cmd.as_str() {
                 "quit" | "exit" | "q" => {
+                    crate::images::clear_staged_images(&mut pending_images);
                     let stopped = service_mgr.stop_all();
                     if !stopped.is_empty() {
                         ui.step_rust(
@@ -1187,6 +1193,65 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                     let lines: Vec<String> = snap.lines().map(str::to_string).collect();
                     ui.notice_card("GIT SNAPSHOT · READ-ONLY", &lines, Tone::Info);
                 }
+                "image" | "img" => match arg_rest.trim() {
+                    "" | "list" => {
+                        if pending_images.is_empty() {
+                            ui.notice_card(
+                                    "ATTACHED IMAGES",
+                                    &[
+                                        "No images attached.".to_string(),
+                                        "Usage: /image <path>  (png/jpg/jpeg/webp/gif, max 10 MiB; drag-and-drop supported)".to_string(),
+                                        "Clear: /image clear".to_string(),
+                                    ],
+                                    Tone::Info,
+                                );
+                        } else {
+                            let lines: Vec<String> = pending_images
+                                .iter()
+                                .enumerate()
+                                .map(|(i, img)| {
+                                    format!(
+                                        "[{}] {} ({}, {} bytes)",
+                                        i + 1,
+                                        img.file_name,
+                                        img.mime,
+                                        img.size_bytes
+                                    )
+                                })
+                                .collect();
+                            ui.notice_card("ATTACHED IMAGES (NEXT MESSAGE)", &lines, Tone::Ok);
+                        }
+                    }
+                    "clear" | "reset" => {
+                        let n = pending_images.len();
+                        crate::images::clear_staged_images(&mut pending_images);
+                        ui.step_rust("IMAGE", &format!("cleared {n} attached image(s)"), true);
+                    }
+                    path_arg => {
+                        if pending_images.len() >= crate::images::MAX_ATTACHED_IMAGES {
+                            ui.step_rust(
+                                "IMAGE",
+                                &format!(
+                                    "limit reached (max {} images per turn; run /image clear)",
+                                    crate::images::MAX_ATTACHED_IMAGES
+                                ),
+                                false,
+                            );
+                        } else {
+                            match crate::images::validate_and_stage_image(path_arg, &state_dir) {
+                                Ok(img) => {
+                                    let label = format!(
+                                        "attached {} ({}, {} bytes) — will be sent with your next message (Codex: --image · AGY: read_file + --add-dir)",
+                                        img.file_name, img.mime, img.size_bytes
+                                    );
+                                    pending_images.push(img);
+                                    ui.step_rust("IMAGE", &label, true);
+                                }
+                                Err(e) => println!("  {} {}", ui.red("✕"), e),
+                            }
+                        }
+                    }
+                },
                 "update" | "version" => {
                     let _ = crate::update::run_update_command(base_args, ui);
                 }
@@ -1662,9 +1727,11 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                 Some(coord_ctx.as_str()),
                 &services_sec,
                 session_access,
+                &pending_images,
                 ui,
             ) {
                 Ok((turn, _rl)) => {
+                    crate::images::clear_staged_images(&mut pending_images);
                     ui.reply_block_role(lead.backend.role(), lead_name, &turn.reply);
                     repo_memory.record_and_save(&state_dir, "Owner", MemoryKind::Chat, trimmed);
                     repo_memory.record_and_save(
@@ -3700,6 +3767,31 @@ fn handle_access_command(
     }
 }
 
+fn parse_dev_targets(tokens: &[&str]) -> (Vec<String>, bool) {
+    let mut targets = Vec::new();
+    let mut explicit_yes = false;
+    for tok in tokens {
+        for part in tok.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "yes" | "y" | "confirm"
+            ) {
+                explicit_yes = true;
+            } else if !targets
+                .iter()
+                .any(|t: &String| t.eq_ignore_ascii_case(trimmed))
+            {
+                targets.push(trimmed.to_string());
+            }
+        }
+    }
+    (targets, explicit_yes)
+}
+
 fn handle_dev_command(
     mgr: &mut ServiceManager,
     repo_memory: &mut RepoMemory,
@@ -3719,12 +3811,23 @@ fn handle_dev_command(
             print_dev_status_card(mgr, ui);
         }
         "start" | "up" | "run" => {
-            let explicit_yes = matches!(
-                third_arg.to_ascii_lowercase().as_str(),
-                "yes" | "y" | "confirm"
-            );
-            let target_name = if !name_arg.is_empty() {
-                name_arg.to_string()
+            let rest: Vec<&str> = parts.collect();
+            let mut all_tokens: Vec<&str> = Vec::with_capacity(2 + rest.len());
+            if !name_arg.is_empty() {
+                all_tokens.push(name_arg);
+            }
+            if !third_arg.is_empty() {
+                all_tokens.push(third_arg);
+            }
+            all_tokens.extend(rest);
+
+            let (raw_targets, explicit_yes) = parse_dev_targets(&all_tokens);
+            let targets: Vec<String> = if !raw_targets.is_empty() {
+                if raw_targets.iter().any(|t| t.eq_ignore_ascii_case("all")) {
+                    mgr.catalog().iter().map(|s| s.name.clone()).collect()
+                } else {
+                    raw_targets
+                }
             } else if io::stdin().is_terminal() && !mgr.catalog().is_empty() {
                 let rows: Vec<(String, String, String)> = mgr
                     .catalog()
@@ -3741,40 +3844,71 @@ fn handle_dev_command(
                 ui.settings_card(
                     "START BACKGROUND DEV SERVICE",
                     &rows,
-                    "Pick service number (Enter to cancel).",
+                    "Pick service number, comma list (e.g. 1,2), or 'all' (Enter to cancel).",
                 );
-                let sel = prompt_raw_choice(&format!("Service [1-{}]: ", mgr.catalog().len()));
-                if let Ok(idx) = sel.parse::<usize>()
-                    && idx >= 1
-                    && idx <= mgr.catalog().len()
-                {
-                    mgr.catalog()[idx - 1].name.clone()
+                let sel = prompt_raw_choice(&format!("Service [1-{}/all]: ", mgr.catalog().len()));
+                if sel.eq_ignore_ascii_case("all") {
+                    mgr.catalog().iter().map(|s| s.name.clone()).collect()
                 } else {
-                    ui.step_rust("DEV", "cancelled", true);
-                    return;
+                    let mut picked = Vec::new();
+                    for tok in sel.split([',', ' ']).filter(|s| !s.is_empty()) {
+                        if let Ok(idx) = tok.parse::<usize>()
+                            && idx >= 1
+                            && idx <= mgr.catalog().len()
+                        {
+                            picked.push(mgr.catalog()[idx - 1].name.clone());
+                        }
+                    }
+                    if picked.is_empty() {
+                        ui.step_rust("DEV", "cancelled", true);
+                        return;
+                    }
+                    picked
                 }
             } else {
                 println!(
-                    "  {} usage: /dev start <service>  (run `/dev` to list detected services)",
+                    "  {} usage: /dev start <service...> | all  (run `/dev` to list detected services)",
                     ui.muted("dev:")
                 );
                 return;
             };
-            start_service_with_confirmation(
-                mgr,
-                repo_memory,
-                state_dir,
-                &target_name,
-                explicit_yes,
-                lead_delegated,
-                ui,
-            );
+            if targets.is_empty() {
+                ui.step_rust(
+                    "DEV",
+                    "no runnable dev services detected in this repo",
+                    false,
+                );
+                return;
+            }
+            for target_name in targets {
+                start_service_with_confirmation(
+                    mgr,
+                    repo_memory,
+                    state_dir,
+                    &target_name,
+                    explicit_yes,
+                    lead_delegated,
+                    ui,
+                );
+            }
         }
         "stop" | "down" | "kill" | "close" => {
-            let targets = if name_arg.is_empty() || name_arg.eq_ignore_ascii_case("all") {
+            let rest: Vec<&str> = parts.collect();
+            let mut all_tokens: Vec<&str> = Vec::with_capacity(2 + rest.len());
+            if !name_arg.is_empty() {
+                all_tokens.push(name_arg);
+            }
+            if !third_arg.is_empty() {
+                all_tokens.push(third_arg);
+            }
+            all_tokens.extend(rest);
+            let (raw_targets, _) = parse_dev_targets(&all_tokens);
+            let targets = if raw_targets.is_empty()
+                || raw_targets.iter().any(|t| t.eq_ignore_ascii_case("all"))
+            {
                 vec!["all".to_string()]
             } else {
-                vec![name_arg.to_string()]
+                raw_targets
             };
             stop_services_from_request(mgr, repo_memory, state_dir, &targets, ui);
         }

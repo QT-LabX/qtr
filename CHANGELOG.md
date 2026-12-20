@@ -2,6 +2,26 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.11.0] — 2026-12-20
+
+### Added / Fixed
+- **Multi-variant & scalable service discovery (`src/services.rs`):**
+  - Auto-discovers ALL runnable `dev:*`, `serve:*`, and non-prod `start:*` scripts per `package.json` as `<folder>:<script>` (e.g. `enterprise-api:dev:synthetic`, `enterprise-web:dev:synthetic`) so Lead and `/dev start` can launch synthetic/demo/custom backend + frontend stacks simultaneously.
+  - Scans `services/*` in addition to root and `apps/*`, infers `PORT=NNNN` from script definitions, and supports optional `.qtr/services.toml` custom argv-only service manifests (with strict `cwd` path-escape validation) for arbitrarily large multi-service repos.
+
+## [0.10.1] — 2026-12-20
+
+### Fixed / Improved
+- **Multi-service `/dev start` & `/dev stop` (`src/shell/mod.rs`):** `/dev start` now accepts multiple service names (`/dev start backend frontend`, `/dev start backend,frontend yes`), `all` (`/dev start all`), and multi-pick (`1,2` / `all`) in the interactive menu — instead of silently ignoring every service after the first. `/dev stop` supports multiple names symmetrically.
+
+## [0.10.0] — 2026-12-20
+
+### Added
+- **Image attachment support (`/image`, `src/images.rs`, `src/engine.rs`, `src/chat.rs`, `src/shell/mod.rs`, `src/prompt.rs`):**
+  - `/image <path>` (drag-and-drop quoted paths supported), `/image list`, `/image clear`, and live `[N img]` prompt badge.
+  - Validates file existence, allowed extensions (`png`, `jpg`, `jpeg`, `webp`, `gif`), size cap (`<= 10 MiB`), and magic-byte signatures; stages private copies outside the target repo under `<state_dir>/attachments/` (`0600` on Unix) and auto-cleans after sending or exiting.
+  - Native **Codex** `--image <FILE>` attachment AND live-verified **AGY** `read_file` vision via `--add-dir <attachments_dir>`.
+
 ## [0.9.5] — 2026-12-20
 
 ### Improved

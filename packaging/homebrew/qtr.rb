@@ -4,7 +4,7 @@
 class Qtr < Formula
   desc "Bounded, multi-engine AI CLI coordinator (Codex, AGY, Claude, Gemini)"
   homepage "https://github.com/QT-LabX/qtr"
-  version "0.9.5"
+  version "0.11.0"
   license "MIT"
 
   on_macos do

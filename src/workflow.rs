@@ -1610,6 +1610,7 @@ fn invoke_lead(
             // Hard invariant: PLAN/REVIEW calls never reuse AGY Dev's conversation_id.
             lead_conversation_id: None,
             model_override,
+            images: &[],
             timeout,
             initial_activity,
         },
@@ -1693,6 +1694,7 @@ Return strict JSON with verdict (PASS|WARN|CONCERNS), summary, and findings arra
             // Always fresh isolated session (never shares Dev's conversation_id).
             lead_conversation_id: None,
             model_override: None,
+            images: &[],
             timeout: timeout.min(Duration::from_secs(120)),
             initial_activity: "reviewing diff (QA gate)…",
         },

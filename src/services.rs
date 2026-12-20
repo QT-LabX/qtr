@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::Value;
 
+use crate::config::validate_allowed_path;
 use crate::error::{RunnerError, StopKind};
 use crate::platform::{open_private_write, resolve_executable, set_private_dir_permissions};
 use crate::sanitize::{redact_secrets, sanitize_and_truncate};
@@ -27,6 +29,29 @@ pub struct ServiceSpec {
     pub cwd: PathBuf,
     pub rel_cwd: String,
     pub expected_port: Option<u16>,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomServicesFile {
+    #[serde(default)]
+    services: Vec<CustomServiceEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomServiceEntry {
+    name: String,
+    program: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    expected_port: Option<u16>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 impl ServiceSpec {
@@ -245,6 +270,7 @@ impl ServiceManager {
         let mut cmd = Command::new(&resolved_program);
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
+            .envs(&spec.env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -576,16 +602,24 @@ impl Drop for ServiceManager {
     }
 }
 
-/// Auto-detects safe runnable dev services from `package.json` (root + `apps/*`), `Cargo.toml`, etc.
+/// Auto-detects safe runnable dev services from `.qtr/services.toml` (highest precedence),
+/// `package.json` (root + `apps/*` + `services/*`, including all `dev:*` / `serve:*` / `start:*`
+/// variants), Flutter apps, and `Cargo.toml`.
 pub fn discover_services(worktree: &Path) -> Vec<ServiceSpec> {
     let mut specs: Vec<ServiceSpec> = Vec::new();
+
+    // 0. Optional repo-defined custom services (`.qtr/services.toml`) — supports arbitrary stacks.
+    collect_custom_services(worktree, &mut specs);
 
     // 1. Root package.json
     collect_npm_service(worktree, ".", None, &mut specs);
 
-    // 2. Monorepo sub-apps under `apps/*` (sorted for deterministic ordering)
-    let apps_dir = worktree.join("apps");
-    if let Ok(rd) = fs::read_dir(&apps_dir) {
+    // 2. Monorepo sub-apps under `apps/*` and `services/*` (sorted for deterministic ordering)
+    for parent in ["apps", "services"] {
+        let parent_dir = worktree.join(parent);
+        let Ok(rd) = fs::read_dir(&parent_dir) else {
+            continue;
+        };
         let mut subdirs: Vec<PathBuf> = rd
             .filter_map(Result::ok)
             .map(|e| e.path())
@@ -599,7 +633,7 @@ pub fn discover_services(worktree: &Path) -> Vec<ServiceSpec> {
             if folder.starts_with('.') || folder == "node_modules" {
                 continue;
             }
-            let rel = format!("apps/{folder}");
+            let rel = format!("{parent}/{folder}");
             collect_npm_service(&dir, &rel, Some(folder), &mut specs);
 
             // Flutter app detection (`apps/mobile/pubspec.yaml` -> Chrome dev preview)
@@ -611,12 +645,13 @@ pub fn discover_services(worktree: &Path) -> Vec<ServiceSpec> {
                     cwd: dir,
                     rel_cwd: rel,
                     expected_port: None,
+                    env: BTreeMap::new(),
                 });
             }
         }
     }
 
-    // 3. Standalone Rust binary repo (only if no npm services were detected)
+    // 3. Standalone Rust binary repo (only if no npm/custom services were detected)
     if specs.is_empty() && worktree.join("Cargo.toml").exists() {
         specs.push(ServiceSpec {
             name: "cargo-run".to_string(),
@@ -625,10 +660,66 @@ pub fn discover_services(worktree: &Path) -> Vec<ServiceSpec> {
             cwd: worktree.to_path_buf(),
             rel_cwd: ".".to_string(),
             expected_port: None,
+            env: BTreeMap::new(),
         });
     }
 
     specs
+}
+
+fn collect_custom_services(worktree: &Path, out: &mut Vec<ServiceSpec>) {
+    let manifest = worktree.join(".qtr").join("services.toml");
+    let Ok(raw) = fs::read_to_string(&manifest) else {
+        return;
+    };
+    let Ok(parsed) = toml::from_str::<CustomServicesFile>(&raw) else {
+        return;
+    };
+    for entry in parsed.services {
+        let name = entry.name.trim().to_string();
+        let program = entry.program.trim().to_string();
+        if name.is_empty()
+            || program.is_empty()
+            || out.iter().any(|s| s.name.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let (cwd, rel_cwd) = match entry
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None | Some(".") => (worktree.to_path_buf(), ".".to_string()),
+            Some(rel) => {
+                if validate_allowed_path(rel, &name).is_err() {
+                    continue;
+                }
+                let abs = worktree.join(rel);
+                if !abs.is_dir() {
+                    continue;
+                }
+                (abs, rel.replace('\\', "/"))
+            }
+        };
+        out.push(ServiceSpec {
+            name,
+            program,
+            args: entry.args,
+            cwd,
+            rel_cwd,
+            expected_port: entry.expected_port,
+            env: entry.env,
+        });
+    }
+}
+
+fn is_runnable_variant_script(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower == "start:prod" || lower == "start:production" {
+        return false;
+    }
+    lower.starts_with("dev:") || lower.starts_with("serve:") || lower.starts_with("start:")
 }
 
 fn collect_npm_service(
@@ -648,39 +739,82 @@ fn collect_npm_service(
         return;
     };
 
-    let chosen_script = ["dev", "start:dev", "serve", "start"]
+    let primary_script = ["dev", "start:dev", "serve", "start"]
         .into_iter()
         .find(|s| scripts.get(*s).and_then(Value::as_str).is_some());
-    let Some(script_name) = chosen_script else {
-        return;
-    };
 
-    let service_name = preferred_name
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "dev".to_string());
-    if out.iter().any(|s| s.name == service_name) {
-        return;
+    if let Some(script_name) = primary_script {
+        let service_name = preferred_name
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "dev".to_string());
+        if !out.iter().any(|s| s.name == service_name) {
+            let script_cmd = scripts
+                .get(script_name)
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let expected_port = infer_expected_port(&service_name, script_cmd);
+            out.push(ServiceSpec {
+                name: service_name,
+                program: "npm".to_string(),
+                args: vec!["run".to_string(), script_name.to_string()],
+                cwd: dir.to_path_buf(),
+                rel_cwd: rel_cwd.to_string(),
+                expected_port,
+                env: BTreeMap::new(),
+            });
+        }
     }
 
-    let script_cmd = scripts
-        .get(script_name)
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let expected_port = infer_expected_port(&service_name, script_cmd);
+    // Also register every additional runnable dev/serve/start variant (e.g. `dev:synthetic`,
+    // `dev:demo`, `dev:live`) as `<folder>:<script>` so Lead and `/dev start` can launch them!
+    let mut variant_keys: Vec<&str> = scripts
+        .iter()
+        .filter_map(|(k, v)| {
+            v.as_str()?;
+            if Some(k.as_str()) == primary_script {
+                return None;
+            }
+            is_runnable_variant_script(k).then_some(k.as_str())
+        })
+        .collect();
+    variant_keys.sort();
 
-    out.push(ServiceSpec {
-        name: service_name.clone(),
-        program: "npm".to_string(),
-        args: vec!["run".to_string(), script_name.to_string()],
-        cwd: dir.to_path_buf(),
-        rel_cwd: rel_cwd.to_string(),
-        expected_port,
-    });
+    for script_name in variant_keys {
+        let service_name = match preferred_name {
+            Some(prefix) => format!("{prefix}:{script_name}"),
+            None => script_name.to_string(),
+        };
+        if out.iter().any(|s| s.name == service_name) {
+            continue;
+        }
+        let script_cmd = scripts
+            .get(script_name)
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let expected_port = infer_expected_port(&service_name, script_cmd);
+        out.push(ServiceSpec {
+            name: service_name,
+            program: "npm".to_string(),
+            args: vec!["run".to_string(), script_name.to_string()],
+            cwd: dir.to_path_buf(),
+            rel_cwd: rel_cwd.to_string(),
+            expected_port,
+            env: BTreeMap::new(),
+        });
+    }
 }
 
 fn infer_expected_port(name: &str, script_cmd: &str) -> Option<u16> {
-    // Check explicit `--port NNNN` or `-p NNNN` in script definition
+    // Check explicit `--port NNNN`, `-p NNNN`, or `PORT=NNNN` in script definition
     let tokens: Vec<&str> = script_cmd.split_whitespace().collect();
+    for tok in &tokens {
+        if let Some(raw_port) = tok.strip_prefix("PORT=")
+            && let Ok(port) = raw_port.parse::<u16>()
+            && port >= 1024
+        {
+            return Some(port);
+        }
+    }
     for pair in tokens.windows(2) {
         if matches!(pair[0], "--port" | "-p")
             && let Ok(port) = pair[1].parse::<u16>()
@@ -838,6 +972,69 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn discovers_dev_variants_services_dir_and_custom_services_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "qtr-svc-variants-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("apps/enterprise-api")).unwrap();
+        fs::create_dir_all(dir.join("services/worker")).unwrap();
+        fs::create_dir_all(dir.join(".qtr")).unwrap();
+
+        fs::write(
+            dir.join("apps/enterprise-api/package.json"),
+            r#"{"scripts":{"start":"node dist/main.js","start:prod":"node dist/live-main.js","dev:synthetic":"PORT=4310 node scripts/dev-synthetic-e2e.cjs"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("services/worker/package.json"),
+            r#"{"scripts":{"dev":"node worker.js"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".qtr/services.toml"),
+            r#"
+[[services]]
+name = "custom-api"
+program = "python3"
+args = ["-m", "http.server", "8080"]
+cwd = "services/worker"
+expected_port = 8080
+
+[[services]]
+name = "bad-escape"
+program = "sh"
+cwd = "../outside"
+"#,
+        )
+        .unwrap();
+
+        let svcs = discover_services(&dir);
+        let names: Vec<&str> = svcs.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"custom-api"), "names: {names:?}");
+        assert!(
+            !names.contains(&"bad-escape"),
+            "path escape must be ignored"
+        );
+        assert!(names.contains(&"enterprise-api"));
+        assert!(names.contains(&"enterprise-api:dev:synthetic"));
+        assert!(!names.contains(&"enterprise-api:start:prod"));
+        assert!(names.contains(&"worker"));
+
+        let syn = svcs
+            .iter()
+            .find(|s| s.name == "enterprise-api:dev:synthetic")
+            .unwrap();
+        assert_eq!(syn.expected_port, Some(4310));
+        assert_eq!(syn.args, vec!["run", "dev:synthetic"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn service_manager_starts_detects_url_redacts_logs_and_stops_cleanly() {
@@ -871,6 +1068,7 @@ mod tests {
             cwd: repo.clone(),
             rel_cwd: ".".to_string(),
             expected_port: None,
+            env: BTreeMap::new(),
         });
 
         let started = mgr

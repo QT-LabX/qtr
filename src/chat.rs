@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::config::{AgyConfig, AgyLeadConfig, Budgets, CodexConfig, Config, SessionAccess};
 use crate::engine::{LeadBackend, LeadEngine, LeadRequest};
 use crate::error::{RunnerError, StopKind};
+use crate::images::{AttachedImage, format_image_prompt_section};
 use crate::memory::{DEFAULT_PROMPT_MEMORY_CHARS, RepoMemory};
 use crate::process::{extract_denied_actions, run_command_bounded};
 use crate::sanitize::sanitize_and_truncate;
@@ -110,6 +111,7 @@ pub fn run_lead_chat_turn(
     verify_snapshot: Option<&str>,
     services_section: &str,
     access: SessionAccess,
+    images: &[AttachedImage],
     ui: Ui,
 ) -> Result<(CodexChatTurn, Option<crate::limits::QuotaInfo>), RunnerError> {
     fs::create_dir_all(state_dir).map_err(|e| {
@@ -124,17 +126,23 @@ pub fn run_lead_chat_turn(
     let lead_name = lead.backend.display_name();
 
     let catalog = format_skill_catalog_for_lead(enabled_skills, pinned_skill, skill_mode);
-    let prompt = build_chat_prompt(
-        lead_name,
-        worktree,
-        branch,
-        memory,
-        user_message,
-        &catalog,
-        verify_snapshot,
-        services_section,
-        access,
+    let prompt = format!(
+        "{}{}",
+        build_chat_prompt(
+            lead_name,
+            worktree,
+            branch,
+            memory,
+            user_message,
+            &catalog,
+            verify_snapshot,
+            services_section,
+            access,
+        ),
+        format_image_prompt_section(images)
     );
+    let image_paths: Vec<std::path::PathBuf> =
+        images.iter().map(|i| i.staged_path.clone()).collect();
     let resp = invoke_lead_with_no_tools_retry(
         lead,
         &format!("{lead_name} chat"),
@@ -142,6 +150,7 @@ pub fn run_lead_chat_turn(
         &schemas.codex_chat,
         worktree,
         Some(&last_msg_path),
+        &image_paths,
         Duration::from_secs(120),
         "thinking…",
         ui,
@@ -159,6 +168,7 @@ fn invoke_lead_with_no_tools_retry(
     schema_path: &Path,
     worktree: &Path,
     last_msg_path: Option<&Path>,
+    images: &[std::path::PathBuf],
     timeout: Duration,
     initial_activity: &str,
     ui: Ui,
@@ -172,6 +182,7 @@ fn invoke_lead_with_no_tools_retry(
             last_msg_path,
             lead_conversation_id: None,
             model_override: None,
+            images,
             timeout,
             initial_activity,
         },
@@ -201,6 +212,7 @@ Do NOT invoke ANY tool or shell command. Return ONLY the strict JSON object dire
                     last_msg_path,
                     lead_conversation_id: None,
                     model_override: None,
+                    images,
                     timeout,
                     initial_activity: "retrying without tools…",
                 },
@@ -782,6 +794,7 @@ Sub-agent responses (round {round_num}):{notes}",
         &schemas.codex_debate_step,
         worktree,
         Some(&last_msg_path),
+        &[],
         Duration::from_secs(DEFAULT_SUBAGENT_TIMEOUT_SECS),
         &activity,
         ui,
@@ -829,6 +842,7 @@ Return strict JSON matching the schema.",
             last_msg_path: Some(&last_msg_path),
             lead_conversation_id: None,
             model_override: None,
+            images: &[],
             timeout: Duration::from_secs(90),
             initial_activity: "reviewing permission request…",
         },

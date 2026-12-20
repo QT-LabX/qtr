@@ -185,6 +185,12 @@ const COMMANDS: &[CommandSpec] = &[
         takes_arg: false,
     },
     CommandSpec {
+        cmd: "/image",
+        display: "/image [path|list|clear]",
+        desc: "Attach screenshot/image for Lead (native Codex --image)",
+        takes_arg: true,
+    },
+    CommandSpec {
         cmd: "/undo",
         display: "/undo [ref] [exec]",
         desc: "Safe rollback (backup branch, dry-run first)",

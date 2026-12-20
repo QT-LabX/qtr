@@ -10,6 +10,7 @@ mod error;
 mod failover;
 mod git;
 mod github_pr;
+mod images;
 mod limits;
 mod memory;
 mod plan;

@@ -374,6 +374,7 @@ pub fn run_plan(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
                 last_msg_path: Some(&last_msg_path),
                 lead_conversation_id: None,
                 model_override: None,
+                images: &[],
                 timeout: Duration::from_secs(120),
                 initial_activity: &format!(
                     "thinking… (plan turn {turn_num}/{})",
