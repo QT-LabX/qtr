@@ -133,7 +133,7 @@ pub fn run_init(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
 
     cfg.save_toml(&out_path)?;
     ui.banner(
-        "qtr v0.3 · Initialized",
+        concat!("qtr v", env!("CARGO_PKG_VERSION"), " · Initialized"),
         &[
             format!("Repo    : {}", worktree.display()),
             format!("Branch  : {branch}"),
@@ -206,7 +206,16 @@ pub fn run_plan(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
     }
     if lead_backend == LeadBackend::AgyPlan {
         if let Some(ref m) = args.lead_model {
-            agy_lead_cfg.model = m.clone();
+            let lower = m.trim().to_ascii_lowercase();
+            let is_openai = lower.starts_with("gpt-")
+                || lower.starts_with("codex-")
+                || lower == "o1"
+                || lower == "o3"
+                || lower.starts_with("o3-")
+                || lower.starts_with("o4-");
+            if !is_openai {
+                agy_lead_cfg.model = m.clone();
+            }
         }
         if let Some(ref e) = args.lead_effort {
             agy_lead_cfg.effort = e.clone();

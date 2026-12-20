@@ -179,6 +179,12 @@ const COMMANDS: &[CommandSpec] = &[
         takes_arg: true,
     },
     CommandSpec {
+        cmd: "/git",
+        display: "/git",
+        desc: "Show live read-only Git snapshot (works on worktrees)",
+        takes_arg: false,
+    },
+    CommandSpec {
         cmd: "/undo",
         display: "/undo [ref] [exec]",
         desc: "Safe rollback (backup branch, dry-run first)",

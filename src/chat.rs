@@ -29,8 +29,8 @@ pub const MAX_DEBATE_ROUNDS: u32 = 5;
 pub const MAX_SUBAGENTS: usize = 6;
 pub const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 240;
 pub const DEFAULT_MAX_PARALLEL_SUBAGENTS: usize = 3;
-const AGY_REPLY_MAX_BYTES: usize = 4500;
-const CODEX_SYNTH_NOTE_MAX_BYTES: usize = 4200;
+const AGY_REPLY_MAX_BYTES: usize = 6500;
+const CODEX_SYNTH_NOTE_MAX_BYTES: usize = 6000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalPolicy {
@@ -226,8 +226,8 @@ fn subagent_access_rules(access: SessionAccess) -> &'static str {
 - Preserve --sandbox at all times. NEVER run git commit, git push, rm -rf, deploy, modify global settings, or touch secrets."
         }
         SessionAccess::Full => {
-            "- LEAD-DELEGATED FULL SANDBOX MODE (session-only, --sandbox ON): You MAY create/edit repository files AND run scoped local build/test commands inside this workspace. If you have a technical question or need clarification, ask Lead clearly — Lead is authorized to answer & confirm bounded work across follow-up rounds.\n\
-- Preserve --sandbox at all times. NEVER run git commit, git push, rm -rf, production DB drops/deploys, modify global settings, or touch secrets."
+            "- LEAD-DELEGATED FULL SANDBOX MODE (session-only, --sandbox ON): You MAY create/edit repository files, inspect the workspace, and run scoped local build/test commands inside this workspace (when the task asks for changes). If the owner only asked for an audit or plan, do NOT create unrequested report files — return findings directly. For Git state (branch, status, log, remotes, diff, worktrees), cite the Coordinator-Verified Git Snapshot directly instead of fighting `.git` sandbox errors. If you have a technical question or need clarification, ask Lead clearly — Lead is authorized to answer & confirm bounded work across follow-up rounds.\n\
+- Preserve --sandbox at all times. NEVER run git commit, git push, git reset --hard, rm -rf, production DB drops/deploys, modify global settings, or touch secrets."
         }
     }
 }
@@ -366,7 +366,7 @@ Your previous summary:\n{}\n\n\
 Lead follow-up:\n{}",
                 sanitize_and_truncate(&prev.name, 48),
                 sanitize_and_truncate(&prev.role, 80),
-                sanitize_and_truncate(&prev.reply, 1200),
+                sanitize_and_truncate(&prev.reply, 3200),
                 sanitize_and_truncate(&fu.message, 1800)
             )
         };
@@ -1133,7 +1133,7 @@ fn build_chat_prompt(
             "Sub-agent Session Access: AUTO (`--mode auto --sandbox`, owner-confirmed). Sub-agents CAN create/edit files AND run scoped local test/build commands inside `--sandbox` when assigned (no git commit/push/destructive commands)."
         }
         SessionAccess::Full => {
-            "Sub-agent Session Access: FULL / LEAD-DELEGATED (session-only, owner-confirmed once, `--sandbox` ON). You (Lead) are authorized to directly approve starting/stopping repo-detected dev services (`start_service`/`stop_service`), answer sub-agent technical clarifications, and approve bounded sandboxed retries without prompting the owner. Hard limits remain enforced by Rust: `--sandbox` stays ON, only detected repo services, no `git push`/destructive ops/global edits/secrets."
+            "Sub-agent Session Access: FULL / LEAD-DELEGATED (session-only, owner-confirmed once with warning, `--sandbox` ON). You (Lead) are authorized to directly approve starting/stopping repo-detected dev services (`start_service`/`stop_service`), answer sub-agent technical clarifications, and approve bounded sandboxed edits/builds/tests without prompting the owner. Use the Coordinator-Verified Git Snapshot below for exact Git status/branch/log/remotes/worktrees (works even on linked Git worktrees). During read-only audit/plan requests, instruct sub-agents NOT to create unrequested files unless the owner asked to save one. Hard limits remain enforced by Rust: `--sandbox` stays ON, only detected repo services, no `git push`/destructive ops/global edits/secrets."
         }
     };
 

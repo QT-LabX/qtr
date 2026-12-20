@@ -3,7 +3,9 @@ mod memory_ui;
 mod models;
 
 use help::{print_command_guide, print_help};
-use memory_ui::{handle_memory_command, handle_memory_reset};
+use memory_ui::{
+    handle_memory_command, handle_memory_reset, load_input_history, save_input_history,
+};
 use models::{
     apply_dev_model, apply_lead_model, build_hint_context, dev_model_choices, lead_model_choices,
     parse_dev_effort, parse_lead_effort, saved_lead_model_for,
@@ -422,7 +424,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
     }
     println!();
 
-    let mut input_history: Vec<String> = Vec::new();
+    let mut input_history: Vec<String> = load_input_history(&state_dir);
     let mut verify_snapshot: Option<String> = None;
     let mut service_mgr = ServiceManager::new(&worktree, &state_dir);
 
@@ -463,7 +465,13 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
         );
         let line = match read_line_with_hints(&prompt_str, &hint_ctx, &input_history, ui)? {
             LineInput::Line(s) => s,
-            LineInput::Eof => break,
+            LineInput::Eof => {
+                if !repo_memory.is_empty() {
+                    let _ = repo_memory.save(&state_dir);
+                }
+                save_input_history(&state_dir, &input_history);
+                break;
+            }
             LineInput::Interrupted => {
                 println!("  {}", ui.muted("(input cancelled — type /quit to exit)"));
                 continue;
@@ -502,12 +510,17 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                         );
                     }
                     if !repo_memory.is_empty() {
+                        let _ = repo_memory.save(&state_dir);
+                    }
+                    save_input_history(&state_dir, &input_history);
+                    if !repo_memory.is_empty() || !input_history.is_empty() {
                         println!(
                             "  {} {}",
                             ui.muted("Memory saved:"),
                             ui.dim(&format!(
-                                "{} turn(s) persisted for this repo — restored next time you run qtr (use /reset to forget).",
-                                repo_memory.turn_count()
+                                "{} turn(s) & {} prompt(s) persisted for this repo — restored next time you run qtr (use /reset to forget).",
+                                repo_memory.turn_count(),
+                                input_history.len()
                             ))
                         );
                     }
@@ -1169,6 +1182,11 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                         println!("  {} {}", ui.red("✕"), e);
                     }
                 }
+                "git" => {
+                    let snap = crate::git::coordinator_git_snapshot(&worktree);
+                    let lines: Vec<String> = snap.lines().map(str::to_string).collect();
+                    ui.notice_card("GIT SNAPSHOT · READ-ONLY", &lines, Tone::Info);
+                }
                 "update" | "version" => {
                     let _ = crate::update::run_update_command(base_args, ui);
                 }
@@ -1630,6 +1648,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
             let lead_name = lead.backend.display_name();
             let pool = list_enabled_skills(&worktree, &prefs.disabled_skills);
             let services_sec = service_mgr.prompt_section();
+            let coord_ctx = combined_coordinator_context(&worktree, verify_snapshot.as_deref());
             match run_lead_chat_turn(
                 &worktree,
                 &branch,
@@ -1640,7 +1659,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                 &pool,
                 active_skill.as_ref(),
                 skill_mode,
-                verify_snapshot.as_deref(),
+                Some(coord_ctx.as_str()),
                 &services_sec,
                 session_access,
                 ui,
@@ -1715,7 +1734,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                                 &pool,
                                 active_skill.as_ref(),
                                 skill_mode,
-                                verify_snapshot.as_deref(),
+                                Some(coord_ctx.as_str()),
                                 &mut repo_memory,
                                 ui,
                             );
@@ -2675,12 +2694,16 @@ fn session_args(
     a.gemini_bin = Some(gemini_cfg.bin.clone());
     a.codex_model = Some(codex_cfg.model.clone());
     a.agy_model = Some(agy_cfg.model.clone());
-    a.lead_model = Some(match engine_mode {
-        EngineMode::AgySolo => agy_lead_cfg.model.clone(),
+    a.lead_model = Some(match (engine_mode, lead_provider) {
+        (EngineMode::AgySolo, _) | (EngineMode::Dual, LeadProvider::Agy) => {
+            agy_lead_cfg.model.clone()
+        }
         _ => codex_cfg.model.clone(),
     });
-    a.lead_effort = Some(match engine_mode {
-        EngineMode::AgySolo => agy_lead_cfg.effort.clone(),
+    a.lead_effort = Some(match (engine_mode, lead_provider) {
+        (EngineMode::AgySolo, _) | (EngineMode::Dual, LeadProvider::Agy) => {
+            agy_lead_cfg.effort.clone()
+        }
         _ => codex_cfg.reasoning_effort.clone(),
     });
     a.dev_model = Some(agy_cfg.model.clone());
@@ -2751,6 +2774,14 @@ fn apply_overrides(cfg: &mut Config, args: &CliArgs) {
             EngineMode::AgySolo => cfg.agy_lead.effort = e.clone(),
             _ => cfg.codex.reasoning_effort = e.clone(),
         }
+    }
+}
+
+fn combined_coordinator_context(worktree: &Path, verify_snapshot: Option<&str>) -> String {
+    let git_snap = crate::git::coordinator_git_snapshot(worktree);
+    match verify_snapshot {
+        Some(v) if !v.trim().is_empty() => format!("{git_snap}\n\n{v}"),
+        _ => git_snap,
     }
 }
 
@@ -3590,11 +3621,15 @@ fn handle_access_command(
             "Lock back: run `/access read-only` or `/readonly on` anytime.".to_string(),
         ],
         SessionAccess::Full => vec![
-            "Delegates: Lead can auto-approve repo-detected dev service starts/stops (`/dev`), bounded `--mode auto --sandbox` sub-agent retries, and sub-agent technical clarifications without `[y/N]` prompts."
+            "WARNING:   UNATTENDED LOCAL ACCESS — Lead can auto-approve repo-detected dev services (`/dev`), bounded `--mode auto --sandbox` file edits, local builds/tests, and sub-agent clarifications without `[y/N]` prompts."
                 .to_string(),
-            "Hard-lock: `--sandbox` ALWAYS stays ON, only detected repo argv services can run, ZERO `git push`, `git reset --hard`, `--dangerously-*`, `--yolo`, global edits, or secrets."
+            "RISK:      Sub-agents may modify repository files or run local commands automatically during this session. Inspect changes with `/diff` or `/git` before committing."
                 .to_string(),
-            "Session:   SESSION-ONLY — never saved to `preferences.toml`; automatically locks back when you exit `qtr` (or run `/readonly on` anytime)."
+            "GIT INFO:  QTR automatically injects a Coordinator-Verified read-only Git snapshot (status/branch/log/remotes/worktrees) — works even on linked Git worktrees."
+                .to_string(),
+            "HARD-LOCK: `--sandbox` ALWAYS stays ON, only detected repo argv services can run, ZERO `git push`, `git reset --hard`, `--dangerously-*`, `--yolo`, global edits, or secrets."
+                .to_string(),
+            "SESSION:   SESSION-ONLY — never saved to `preferences.toml`; automatically locks back when you exit `qtr` (or run `/readonly on` anytime)."
                 .to_string(),
         ],
         SessionAccess::ReadOnly => unreachable!(),

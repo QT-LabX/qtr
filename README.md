@@ -9,7 +9,7 @@ Coordinate a **read-only Technical Lead** and **sandboxed Developer / parallel s
 [![CI](https://github.com/QT-LabX/qtr/actions/workflows/ci.yml/badge.svg)](https://github.com/QT-LabX/qtr/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-dc2626.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-f97316.svg)](Cargo.toml)
-[![Version](https://img.shields.io/badge/Release-v0.9.1-ffffff.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Release-v0.9.4-ffffff.svg)](CHANGELOG.md)
 
 [Quickstart](#-quickstart-linux--fedora) • [Architecture](#-system-architecture) • [Access Ladder](#-4-level-access--safety-ladder) • [Slash Commands](#-interactive-slash-commands) • [Safety Model](#-safety-model) • [Contributing](CONTRIBUTING.md)
 

@@ -139,6 +139,39 @@ pub fn changed_paths(worktree: &Path) -> Result<Vec<String>, RunnerError> {
     Ok(parse_porcelain_z(&status_out))
 }
 
+/// Captures a bounded, secret-redacted, read-only Git snapshot directly via Rust (outside AI
+/// sandboxes) so Lead & sub-agents have verified Git state even on linked Git worktrees whose
+/// `.git` pointer resides outside the sandboxed directory.
+pub fn coordinator_git_snapshot(worktree: &Path) -> String {
+    let sections: &[(&str, &[&str])] = &[
+        ("status -sb", &["status", "-sb"]),
+        ("branch -vv", &["branch", "-vv"]),
+        ("log -n 10", &["log", "-n", "10", "--oneline", "--decorate"]),
+        ("remote -v", &["remote", "-v"]),
+        ("diff --stat", &["diff", "--stat"]),
+        ("worktree list", &["worktree", "list"]),
+    ];
+
+    let mut out = String::from(
+        "Coordinator-Verified Git Snapshot (read-only, executed directly by QTR outside AI sandbox — cite as verified facts; never report `.git` permission denied):",
+    );
+    for (label, args) in sections {
+        let content = match run_git(worktree, args) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    "(clean / empty)".to_string()
+                } else {
+                    crate::sanitize::redact_secrets(&sanitize_and_truncate(trimmed, 700))
+                }
+            }
+            Err(e) => format!("(unavailable: {})", sanitize_and_truncate(&e.message, 160)),
+        };
+        out.push_str(&format!("\n[git {label}]\n{content}"));
+    }
+    out
+}
+
 /// Returns total changed lines (insertions + deletions) across tracked changes vs `HEAD`.
 /// Binary files (`-`) are skipped; returns `None` if `git diff --numstat` fails.
 pub fn diff_line_count(worktree: &Path) -> Option<usize> {
@@ -438,5 +471,15 @@ mod tests {
         let sample = b" M src/lib.rs\0?? notes.txt\0R  new.rs\0old.rs\0";
         let paths = parse_porcelain_z(sample);
         assert_eq!(paths, vec!["new.rs", "notes.txt", "old.rs", "src/lib.rs"]);
+    }
+
+    #[test]
+    fn coordinator_git_snapshot_reports_sections_without_failing() {
+        let snap = coordinator_git_snapshot(Path::new("."));
+        assert!(snap.contains("Coordinator-Verified Git Snapshot"));
+        assert!(snap.contains("[git status -sb]"));
+        assert!(snap.contains("[git branch -vv]"));
+        assert!(snap.contains("[git log -n 10]"));
+        assert!(snap.contains("[git worktree list]"));
     }
 }

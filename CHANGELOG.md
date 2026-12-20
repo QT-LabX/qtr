@@ -2,6 +2,24 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.9.4] — 2026-12-20
+
+### Fixed
+- **AGY-LEAD planner receiving Codex model in `dual` mode (`src/shell/mod.rs`, `src/plan.rs`):** `session_args` now checks `(engine_mode, lead_provider)` so `dual:agy+agy` passes `agy_lead_cfg.model`/`effort` instead of `codex_cfg.model` (`gpt-6.1-terra`), and `run_plan` ignores OpenAI model IDs when invoking `AgyPlan`.
+- **Stale `qtr v0.3 · Initialized` banner (`src/plan.rs`):** Switched to `env!("CARGO_PKG_VERSION")`.
+
+## [0.9.3] — 2026-12-20
+
+### Added
+- **Persistent input history across restarts (`src/shell/memory_ui.rs`, `src/shell/mod.rs`):** Up/Down arrow command & prompt history is now saved (secret-redacted, `0600` on Unix, capped at 100 entries) to `<state_dir>/history.json` on `/exit`, `/quit`, and EOF, and flushed alongside `memory.json`. Restored automatically on next `qtr` launch and cleared on `/reset`.
+
+## [0.9.2] — 2026-12-20
+
+### Added / Improved
+- **Coordinator-Verified read-only Git snapshot (`src/git.rs`, `src/shell/mod.rs`, `src/chat.rs`):** QTR now runs `git status -sb`, `branch -vv`, `log -n 10`, `remote -v`, `diff --stat`, and `worktree list` directly outside the AI sandbox (redacting secrets) and auto-injects them into Lead & `/discuss` prompts — eliminating `.git` permission errors on linked Git worktrees. Added `/git` slash command & autocomplete entry.
+- **Clearer `/access full` warning & guardrails (`src/shell/mod.rs`, `src/chat.rs`):** Explicitly warns that unattended local edits/commands may modify repo files (review with `/diff` or `/git`), keeps `--sandbox` ON with zero `git push`/destructive commands/secrets, and tells sub-agents not to create unrequested files during read-only audits/plans.
+- **Reduced Round 2 truncation (`src/chat.rs`):** Raised `prev.reply` follow-up cap (`1200` → `3200`), `AGY_REPLY_MAX_BYTES` (`4500` → `6500`), and `CODEX_SYNTH_NOTE_MAX_BYTES` (`4200` → `6000`).
+
 ## [0.9.1] — 2026-12-20
 
 Phase 1–3 deep audit fixes.
