@@ -2,6 +2,11 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.9.5] — 2026-12-20
+
+### Improved
+- **Activity-based idle timeout (`src/process.rs`, `src/chat.rs`):** Child processes are no longer killed by a hard wall-clock timer while actively producing output — `last_activity_ms` resets on every stdout/stderr chunk and only terminates when truly unresponsive for `timeout` seconds. Raised default sub-agent idle timeout (`240s` → `600s`) to accommodate heavy buffered `agy --output-format json` audit/fix tasks.
+
 ## [0.9.4] — 2026-12-20
 
 ### Fixed

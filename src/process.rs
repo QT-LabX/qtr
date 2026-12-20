@@ -3,7 +3,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -159,11 +159,22 @@ fn run_command_inner(
     let activity_state = live
         .as_ref()
         .map(|l| Arc::new(Mutex::new(l.initial_activity.clone())));
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
 
     let stdout_state = activity_state.clone();
-    let stdout_handle =
-        thread::spawn(move || read_bounded(stdout_pipe, MAX_CAPTURE_BYTES, stdout_state));
-    let stderr_handle = thread::spawn(move || read_bounded(stderr_pipe, MAX_CAPTURE_BYTES, None));
+    let stdout_hb = Arc::clone(&last_activity_ms);
+    let stdout_handle = thread::spawn(move || {
+        read_bounded(
+            stdout_pipe,
+            MAX_CAPTURE_BYTES,
+            stdout_state,
+            stdout_hb,
+            start,
+        )
+    });
+    let stderr_hb = Arc::clone(&last_activity_ms);
+    let stderr_handle =
+        thread::spawn(move || read_bounded(stderr_pipe, MAX_CAPTURE_BYTES, None, stderr_hb, start));
 
     let status = wait_with_timeout(
         &mut child,
@@ -172,6 +183,7 @@ fn run_command_inner(
         program,
         live.as_ref(),
         activity_state.as_ref(),
+        &last_activity_ms,
         cancel,
     )?;
 
@@ -186,6 +198,7 @@ fn run_command_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_with_timeout(
     child: &mut Child,
     timeout: Duration,
@@ -193,6 +206,7 @@ fn wait_with_timeout(
     program: &str,
     live: Option<&LiveIndicator>,
     activity_state: Option<&Arc<Mutex<String>>>,
+    last_activity_ms: &AtomicU64,
     cancel: Option<&AtomicBool>,
 ) -> Result<std::process::ExitStatus, RunnerError> {
     let is_tty = std::io::stdout().is_terminal();
@@ -245,13 +259,17 @@ fn wait_with_timeout(
                 return Ok(status);
             }
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                // Activity-based idle timeout: only terminate if the process stops producing
+                // any output for `timeout`, never while it is actively working.
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let idle_ms = elapsed_ms.saturating_sub(last_activity_ms.load(Ordering::Relaxed));
+                if idle_ms >= timeout.as_millis() as u64 {
                     clear_spinner_line(live.is_some() && is_tty);
                     terminate_process_group(child);
                     return Err(RunnerError::new(
                         StopKind::Timeout,
                         format!(
-                            "'{program}' exceeded timeout of {}s; child process group terminated",
+                            "'{program}' was unresponsive (no output for {}s); child process group terminated",
                             timeout.as_secs()
                         ),
                     ));
@@ -285,6 +303,8 @@ fn read_bounded<R: Read>(
     pipe: Option<R>,
     max_bytes: usize,
     activity_state: Option<Arc<Mutex<String>>>,
+    last_activity_ms: Arc<AtomicU64>,
+    start: Instant,
 ) -> String {
     let Some(mut reader) = pipe else {
         return String::new();
@@ -296,6 +316,7 @@ fn read_bounded<R: Read>(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                last_activity_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 if collected.len() < max_bytes {
                     let take = (max_bytes - collected.len()).min(n);
                     collected.extend_from_slice(&buf[..take]);

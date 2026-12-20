@@ -27,7 +27,7 @@ use crate::ui::{SubagentVisualState, Tone, Ui};
 
 pub const MAX_DEBATE_ROUNDS: u32 = 5;
 pub const MAX_SUBAGENTS: usize = 6;
-pub const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 240;
+pub const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_PARALLEL_SUBAGENTS: usize = 3;
 const AGY_REPLY_MAX_BYTES: usize = 6500;
 const CODEX_SYNTH_NOTE_MAX_BYTES: usize = 6000;
