@@ -1,8 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{RunnerError, StopKind};
 use crate::limits::QuotaInfo;
+use crate::platform::{open_private_create_new, open_private_write, set_private_dir_permissions};
 use crate::sanitize::sanitize_and_truncate;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -191,7 +191,7 @@ impl StateStore {
                 format!("failed to create state dir {}: {e}", state_dir.display()),
             )
         })?;
-        let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        set_private_dir_permissions(state_dir);
 
         let checkpoint_path = state_dir.join(format!("checkpoint-{run_id}.json"));
         let log_path = state_dir.join(format!("run-{run_id}.log.jsonl"));
@@ -210,18 +210,12 @@ impl StateStore {
         })?;
         let tmp = self.dir.join(format!(".checkpoint-{}.tmp", cp.run_id));
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| {
-                    RunnerError::new(
-                        StopKind::IoError,
-                        format!("open temp checkpoint {}: {e}", tmp.display()),
-                    )
-                })?;
+            let mut file = open_private_write(&tmp, true).map_err(|e| {
+                RunnerError::new(
+                    StopKind::IoError,
+                    format!("open temp checkpoint {}: {e}", tmp.display()),
+                )
+            })?;
             file.write_all(json.as_bytes()).map_err(|e| {
                 RunnerError::new(StopKind::IoError, format!("write temp checkpoint: {e}"))
             })?;
@@ -244,12 +238,7 @@ impl StateStore {
             "event": event,
             "detail": sanitize_and_truncate(detail, 1024),
         });
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&self.log_path)
-        {
+        if let Ok(mut file) = open_private_write(&self.log_path, false) {
             let _ = writeln!(file, "{entry}");
         }
     }
@@ -272,18 +261,12 @@ impl StateStore {
         let json = serde_json::to_string_pretty(ledger).map_err(|e| {
             RunnerError::new(StopKind::IoError, format!("serialize ledger failed: {e}"))
         })?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| {
-                RunnerError::new(
-                    StopKind::IoError,
-                    format!("open temp ledger {}: {e}", tmp.display()),
-                )
-            })?;
+        let mut file = open_private_write(&tmp, true).map_err(|e| {
+            RunnerError::new(
+                StopKind::IoError,
+                format!("open temp ledger {}: {e}", tmp.display()),
+            )
+        })?;
         file.write_all(json.as_bytes()).map_err(|e| {
             RunnerError::new(
                 StopKind::IoError,
@@ -495,19 +478,14 @@ impl WorktreeLock {
                 format!("failed to create state dir {}: {e}", state_dir.display()),
             )
         })?;
-        let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        set_private_dir_permissions(state_dir);
 
         let canonical = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
         let mut hasher = DefaultHasher::new();
         canonical.hash(&mut hasher);
         let lock_path = state_dir.join(format!("worktree-{:016x}.lock", hasher.finish()));
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| {
+        let mut file = open_private_create_new(&lock_path).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
                     RunnerError::new(
                         StopKind::LockHeld,

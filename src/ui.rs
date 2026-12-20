@@ -1,6 +1,4 @@
 use std::io::{self, IsTerminal, Write};
-use std::mem::MaybeUninit;
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,25 +33,7 @@ pub fn clamp_term_width(cols: usize) -> usize {
 }
 
 fn detect_term_width(is_tty: bool) -> usize {
-    let ioctl_cols = if is_tty {
-        let mut ws = MaybeUninit::<libc::winsize>::zeroed();
-        let rc = unsafe {
-            libc::ioctl(
-                std::io::stdout().as_raw_fd(),
-                libc::TIOCGWINSZ,
-                ws.as_mut_ptr(),
-            )
-        };
-        if rc == 0 {
-            let c = unsafe { ws.assume_init() }.ws_col as usize;
-            (c >= 20).then_some(c)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let raw = ioctl_cols
+    let raw = crate::platform::term_width_from_os(is_tty)
         .or_else(|| {
             std::env::var("COLUMNS")
                 .ok()
@@ -251,7 +231,11 @@ impl Ui {
 
         if inner >= 86 {
             let right_panel = [
-                format!("{}  {}", self.white("QTR"), self.brand("v0.4.0")),
+                format!(
+                    "{}  {}",
+                    self.white("QTR"),
+                    self.brand(concat!("v", env!("CARGO_PKG_VERSION")))
+                ),
                 self.muted("Multi-Engine AI Coordinator"),
                 self.brand_rule(28),
                 pill.clone(),
@@ -277,7 +261,7 @@ impl Ui {
             lines.push(format!(
                 "  {} {}  {pill}  {eng_badge}",
                 self.white("QTR"),
-                self.brand("v0.4.0"),
+                self.brand(concat!("v", env!("CARGO_PKG_VERSION"))),
             ));
         } else {
             // Compact split-pane layout (< 60 cols total): crisp 2-line brand header, zero wrap!
@@ -286,7 +270,7 @@ impl Ui {
                 self.brand("◆"),
                 self.brand_wordmark(),
                 self.white("QTR"),
-                self.brand("v0.4.0")
+                self.brand(concat!("v", env!("CARGO_PKG_VERSION")))
             ));
             lines.push(format!("  {pill}  {eng_badge}"));
         }
@@ -431,6 +415,14 @@ impl Ui {
     }
 
     /// Side-by-side Lead + Dev budget/quota dashboard (auto-stacks on narrow terminals).
+    pub fn single_limit_card(&self, card: &AgentMeterCard) {
+        let inner = self.term_width.saturating_sub(4);
+        println!();
+        for line in self.build_meter_card_lines(card, inner) {
+            println!("{line}");
+        }
+    }
+
     pub fn limits_panel(&self, left: &AgentMeterCard, right: &AgentMeterCard) {
         let total = self.term_width;
         if total >= 82 {

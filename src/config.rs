@@ -591,18 +591,15 @@ fn default_plan_mode() -> String {
     "plan".to_string()
 }
 
-/// Computes a repo-external default state directory under XDG_STATE_HOME or ~/.local/state.
+/// Computes a repo-external default state directory (`XDG_STATE_HOME` / `~/.local/state` on Unix,
+/// `LOCALAPPDATA` / `%USERPROFILE%\.local\state` on Windows).
 pub fn default_state_dir(worktree: &Path) -> PathBuf {
     let canonical = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
     let mut hasher = DefaultHasher::new();
     canonical.hash(&mut hasher);
     let key = format!("repo-{:016x}", hasher.finish());
 
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("qtr").join(key)
+    crate::platform::state_base_dir().join("qtr").join(key)
 }
 
 impl Config {

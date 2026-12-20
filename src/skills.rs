@@ -276,22 +276,7 @@ pub fn user_skills_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("qtr").join("skills"));
-    }
-    if let Ok(home) = env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("qtr")
-                .join("skills"),
-        );
-    }
-    None
+    crate::platform::config_base_dir().map(|base| base.join("qtr").join("skills"))
 }
 
 pub fn repo_skills_dir(worktree: &Path) -> PathBuf {
@@ -299,19 +284,17 @@ pub fn repo_skills_dir(worktree: &Path) -> PathBuf {
 }
 
 /// Returns external local Agent Skills directories (`~/.agents/skills`, `~/.gemini/config/skills`,
-/// or `$QTR_EXTERNAL_SKILLS_DIRS` colon-separated override for tests).
+/// or `$QTR_EXTERNAL_SKILLS_DIRS` PATH-separator-delimited override for tests).
 pub fn external_skill_roots() -> Vec<(String, PathBuf)> {
     if let Ok(override_raw) = env::var("QTR_EXTERNAL_SKILLS_DIRS") {
         let trimmed = override_raw.trim();
         if trimmed.is_empty() {
             return Vec::new();
         }
-        return trimmed
-            .split(':')
-            .filter(|s| !s.trim().is_empty())
+        return env::split_paths(trimmed)
+            .filter(|p| !p.as_os_str().is_empty())
             .enumerate()
-            .map(|(idx, p)| {
-                let path = PathBuf::from(p.trim());
+            .map(|(idx, path)| {
                 let label = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -323,10 +306,7 @@ pub fn external_skill_roots() -> Vec<(String, PathBuf)> {
     }
 
     let mut roots = Vec::new();
-    if let Ok(home) = env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        let h = PathBuf::from(home);
+    if let Some(h) = crate::platform::home_dir() {
         roots.push((
             "~/.agents/skills".to_string(),
             h.join(".agents").join("skills"),

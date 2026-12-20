@@ -1,4 +1,5 @@
 use std::io::{IsTerminal, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -17,11 +18,13 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 
+#[cfg(unix)]
 extern "C" fn handle_signal(_sig: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
 pub fn install_signal_handlers() {
+    #[cfg(unix)]
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
@@ -120,12 +123,14 @@ fn run_command_inner(
     }
 
     let start = Instant::now();
-    let mut cmd = Command::new(program);
+    let resolved_program = crate::platform::resolve_executable(program);
+    let mut cmd = Command::new(&resolved_program);
     cmd.args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
@@ -273,26 +278,7 @@ fn clear_spinner_line(active: bool) {
 }
 
 fn terminate_process_group(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
-    if pid > 0 {
-        // Send SIGTERM to the entire process group first.
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-        }
-    }
-    let grace_start = Instant::now();
-    while grace_start.elapsed() < Duration::from_secs(2) {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    if pid > 0 {
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-    let _ = child.wait();
+    crate::platform::terminate_child_tree(child, 2000);
 }
 
 fn read_bounded<R: Read>(

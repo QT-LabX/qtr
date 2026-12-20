@@ -383,6 +383,24 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
         );
     }
 
+    let mut update_handle: Option<
+        std::thread::JoinHandle<Option<crate::update::UpdateCheckResult>>,
+    > = None;
+    if live
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && !crate::update::update_check_disabled()
+        && let Some(cache_dir) = crate::update::default_cache_dir()
+    {
+        if let Some(cached) = crate::update::check_cached_only(&cache_dir) {
+            crate::update::print_update_banner(&cached, ui);
+        } else {
+            update_handle = Some(std::thread::spawn(move || {
+                crate::update::check_background_cached(&cache_dir)
+            }));
+        }
+    }
+
     ui.command_bar();
     if !live {
         println!(
@@ -398,6 +416,12 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
     let mut service_mgr = ServiceManager::new(&worktree, &state_dir);
 
     loop {
+        if update_handle.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(handle) = update_handle.take()
+            && let Ok(Some(res)) = handle.join()
+        {
+            crate::update::print_update_banner(&res, ui);
+        }
         // Dynamically adapt UI width if the user resized their terminal window mid-session.
         ui.refresh_width();
         let base_pill = engine_pill_label(engine_mode, lead_provider, dev_provider);
@@ -1133,6 +1157,9 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                     if let Err(e) = run_report(&a, ui) {
                         println!("  {} {}", ui.red("✕"), e);
                     }
+                }
+                "update" | "version" => {
+                    let _ = crate::update::run_update_command(base_args, ui);
                 }
                 "limit" | "limits" | "quota" => {
                     let mut a = session_args(
@@ -2866,7 +2893,11 @@ fn print_help(ui: Ui) {
         "  {} {} {}",
         ui.brand("◆"),
         ui.brand_wordmark(),
-        ui.dim("· QTR v0.4.0 Multi-Engine AI Coordinator")
+        ui.dim(concat!(
+            "· QTR v",
+            env!("CARGO_PKG_VERSION"),
+            " Multi-Engine AI Coordinator"
+        ))
     );
 }
 
@@ -2918,7 +2949,7 @@ fn print_command_guide(raw_cmd: &str, ui: Ui) {
         "dev" | "serve" | "servers" => Some((
             "/dev",
             "Starts, monitors, tails logs, pops out a terminal log viewer, or cleanly stops background dev servers (e.g. `frontend`, `backend`, `dev`) without blocking chat.",
-            "Runs in dedicated Unix process groups (`setsid`), streams redacted logs to `<state_dir>/services/<name>.log`, asks confirmation before starting, and auto-stops all servers on `/quit`.",
+            "Runs in isolated OS process groups/trees (Unix `setsid`, Windows `taskkill /T /F`), streams redacted logs to `<state_dir>/services/<name>.log`, asks confirmation before starting, and auto-stops all servers on `/quit`.",
             "AI stays sandboxed; only repo-detected argv scripts run (zero shell interpolation); Lead can also propose starting/stopping services via natural chat.",
             "/dev   |   /dev start frontend   |   /dev logs frontend   |   /dev popout frontend   |   /dev stop all",
         )),
@@ -2984,6 +3015,13 @@ fn print_command_guide(raw_cmd: &str, ui: Ui) {
             "Session execution flag only (interactive `qtr` starts LIVE by default).",
             "In DRY mode, zero AI CLI calls and zero repo/state writes occur.",
             "/dry   |   /exec on   |   /exec off",
+        )),
+        "update" | "version" => Some((
+            "/update",
+            "Checks the latest published GitHub Release for QT-LabX/qtr, shows release notes summary, and gives safe update commands.",
+            "Refreshes the 24h update cache at `~/.config/qtr/update-check.json` (`%APPDATA%\\qtr\\update-check.json` on Windows).",
+            "Read-only HTTPS GET (no telemetry); never auto-overwrites your binary. Disable startup checks with `QTR_NO_UPDATE_CHECK=1`.",
+            "/update   |   qtr update   |   qtr --version",
         )),
         "doctor" | "limit" | "limits" | "diff" | "report" | "status" | "roadmap" => Some((
             "Inspection Commands",
@@ -4429,7 +4467,7 @@ fn start_service_with_confirmation(
             &format!("CONFIRM /dev START · {}", spec.name),
             &[
                 format!("Command:   {} (in `{}`)", spec.command_display(), spec.rel_cwd),
-                "Isolation: Dedicated Unix process group (`setsid`) — non-blocking, auto-stopped on `/quit`."
+                "Isolation: Dedicated process group / tree — non-blocking, auto-stopped on `/quit`."
                     .to_string(),
                 format!(
                     "Logs:      streamed & secret-redacted to `<state_dir>/services/{}.log` (use `/dev logs {}` or `/dev popout {}`).",

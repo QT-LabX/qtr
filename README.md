@@ -9,7 +9,7 @@ Coordinate a **read-only Technical Lead** and **sandboxed Developer / parallel s
 [![CI](https://github.com/QT-LabX/qtr/actions/workflows/ci.yml/badge.svg)](https://github.com/QT-LabX/qtr/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-dc2626.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-f97316.svg)](Cargo.toml)
-[![Version](https://img.shields.io/badge/Release-v0.4.0-ffffff.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Release-v0.6.2-ffffff.svg)](CHANGELOG.md)
 
 [Quickstart](#-quickstart-linux--fedora) • [Architecture](#-system-architecture) • [Access Ladder](#-4-level-access--safety-ladder) • [Slash Commands](#-interactive-slash-commands) • [Safety Model](#-safety-model) • [Contributing](CONTRIBUTING.md)
 
@@ -241,6 +241,7 @@ Type `/` inside `qtr` for the **live autocomplete palette** (`Tab` completes, `�
 | | `/limit [live]` | Live `agy usage` quota card (Weekly + 5-Hour pools) & Codex session telemetry |
 | | `/diff [ref]` · `/undo [ref]` · `/report` | Inspect diffs, preview/run safe backup-branch rollback, export `QTR-REPORT.md` |
 | | `/reset [yes]` · `/status` · `/roadmap` | Forget saved repo memory (keeps code/git/prefs), view checkpoints & roadmaps |
+| | `/update` | Check latest GitHub Release, notes summary & safe update commands (`QTR_NO_UPDATE_CHECK=1` opts out) |
 
 ---
 
@@ -293,15 +294,21 @@ Set `min_remaining_quota_pct = 20.0` under `[budgets]` to pause cleanly with exi
 ## Safety Model
 
 ### Enforced by `qtr`
-- **External state:** Locks (`0600`), checkpoints, `ledger.json`, `memory.json`, service logs, and `preferences.toml` live outside your repo under `~/.local/state/qtr/<repo-hash>/` (`0700` dir).
-- **Zero shell interpolation:** All external CLIs, checks, and dev servers run via `std::process::Command` argv arrays in dedicated Unix process groups (`setsid`) with `SIGTERM` → `SIGKILL` cleanup on timeout, `Ctrl+C`, or `--fail-fast`.
+- **External state:** Locks (`0600`), checkpoints, `ledger.json`, `memory.json`, service logs, and `preferences.toml` live outside your repo (`~/.local/state/qtr/<repo-hash>/` with `0700` dir on Unix, or `%LOCALAPPDATA%\qtr\<repo-hash>\` on Windows).
+- **Zero shell interpolation:** All external CLIs, checks, and dev servers run via `std::process::Command` argv arrays in isolated process groups/trees (Unix `setsid` + `SIGTERM` → `SIGKILL`, Windows `taskkill /T /F`) on timeout, `Ctrl+C`, or `--fail-fast`.
 - **Strict schema & path validation:** `deny_unknown_fields` on configs/JSON outputs, fenced JSON stripping, `git status --porcelain=v1 -z -uall` scope verification, and `validate_allowed_path` blocking path traversal.
 - **Secret redaction:** Redacts API keys, Bearer tokens, private key blocks, and sensitive key-value pairs before writing logs, checkpoints, or `memory.json`.
 - **Safe rollback:** Always creates a `qtr-backup/<epoch>` branch first and never deletes untracked files.
 - **Never bypasses sandboxes or pushes remotely:** Zero `--dangerously-*` / `--yolo` / `--trust` flags and zero `git push`.
 
-### Honest Notes / Current Verification Scope
-- Automated CI tests (`81` passing: 34 unit + 47 integration) verify every workflow, memory tier, access level, dev supervisor, and provider adapter deterministically using fake sibling CLIs (zero paid API calls in CI).
+### Cross-Platform Support & Current Verification Scope
+- **Linux (Fedora / Ubuntu):** Full feature set verified locally (`cargo test` passing, including raw-TTY `/` palette arrow keys, `setsid` dev server groups, `0600`/`0700` state files, and Linux terminal log pop-out).
+- **macOS:** Cross-platform Unix implementation including `Terminal.app` (`osascript`) live log pop-out without GNU `tail --pid`. Compiled & tested via the `macos-latest` CI matrix job.
+- **Windows (native & WSL2):**
+  - Native Windows `#[cfg(windows)]` layer (`LOCALAPPDATA`/`APPDATA`/`USERPROFILE` paths, `PATHEXT` shim resolution for `codex.cmd`/`claude.cmd`/`gemini.cmd`/`npm.cmd`/`flutter.bat`, `taskkill /T /F /PID` process-tree cleanup, safe PowerShell `Get-Content -Wait` hint, standard line-input fallback). `libc` is scoped strictly to `[target.'cfg(unix)'.dependencies]`.
+  - Bash-script integration tests in `tests/integration.rs` are gated `#![cfg(unix)]`; cross-platform unit tests, Clippy, and release builds run on all 3 OSes in `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest`).
+  - For the full raw-TTY `/` arrow-key dropdown experience on Windows today, WSL2 is recommended.
+- **Update notifications:** Interactive `qtr` checks `QT-LabX/qtr` GitHub Releases at most once every 24h in the background (strict HTTPS, zero telemetry, opt out via `QTR_NO_UPDATE_CHECK=1`, skipped in `--dry-run`/CI/non-TTY). Run `/update`, `qtr update`, or `qtr --version` anytime — binaries are never auto-overwritten.
 - Real live `agy` (`1.6.1`, including `agy usage --output-format json`) and `codex-cli` (`0.179.0`) probes and sessions have been verified locally on Fedora; `claude` and `gemini` adapters are verified via contract/flag/envelope tests using mock CLIs.
 - `codex-cli` does not expose a standalone `codex usage` subcommand; Codex quota percentages appear only when `codex exec --json` emits `rate_limits` events.
 

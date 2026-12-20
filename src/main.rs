@@ -9,6 +9,7 @@ mod git;
 mod limits;
 mod memory;
 mod plan;
+mod platform;
 mod process;
 mod prompt;
 mod providers;
@@ -20,6 +21,7 @@ mod shell;
 mod skills;
 mod state;
 mod ui;
+mod update;
 mod workflow;
 
 use std::path::PathBuf;
@@ -46,6 +48,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.version {
+        println!("qtr {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
     let ui = Ui::auto(args.no_color);
 
     let result = match args.command {
@@ -58,6 +65,7 @@ fn main() -> ExitCode {
         Command::Report => report::run_report(&args, ui),
         Command::Diff => run_diff_command(&args, ui),
         Command::Rollback => run_rollback_command(&args, ui),
+        Command::Update => update::run_update_command(&args, ui),
         Command::Run => run_command(&args, ui),
     };
 

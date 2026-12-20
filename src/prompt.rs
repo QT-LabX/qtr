@@ -1,9 +1,15 @@
-use std::io::{self, IsTerminal, Write};
+#[cfg(unix)]
+use std::io::IsTerminal;
+use std::io::{self, Write};
+#[cfg(unix)]
 use std::mem::MaybeUninit;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
 use crate::error::{RunnerError, StopKind};
-use crate::ui::{Ui, visible_len};
+use crate::ui::Ui;
+#[cfg(unix)]
+use crate::ui::visible_len;
 
 const MAX_VISIBLE_HINTS: usize = 8;
 
@@ -180,6 +186,12 @@ const COMMANDS: &[CommandSpec] = &[
         display: "/report [path]",
         desc: "Export QTR-REPORT.md from ledger & git",
         takes_arg: true,
+    },
+    CommandSpec {
+        cmd: "/update",
+        display: "/update",
+        desc: "Check latest GitHub Release & update options",
+        takes_arg: false,
     },
     CommandSpec {
         cmd: "/status",
@@ -605,32 +617,38 @@ pub fn read_line_with_hints(
     history: &[String],
     ui: Ui,
 ) -> Result<LineInput, RunnerError> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        print!("{prompt}");
-        io::stdout()
-            .flush()
-            .map_err(|e| RunnerError::new(StopKind::IoError, format!("flush stdout: {e}")))?;
-        let mut line = String::new();
-        let n = io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| RunnerError::new(StopKind::IoError, format!("read stdin: {e}")))?;
-        if n == 0 {
-            println!();
-            return Ok(LineInput::Eof);
-        }
-        return Ok(LineInput::Line(
-            line.trim_end_matches(['\r', '\n']).to_string(),
-        ));
+    #[cfg(unix)]
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return read_line_raw_tty(prompt, ctx, history, ui);
     }
 
-    read_line_raw_tty(prompt, ctx, history, ui)
+    #[cfg(not(unix))]
+    let _ = (ctx, history, ui);
+
+    print!("{prompt}");
+    io::stdout()
+        .flush()
+        .map_err(|e| RunnerError::new(StopKind::IoError, format!("flush stdout: {e}")))?;
+    let mut line = String::new();
+    let n = io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| RunnerError::new(StopKind::IoError, format!("read stdin: {e}")))?;
+    if n == 0 {
+        println!();
+        return Ok(LineInput::Eof);
+    }
+    Ok(LineInput::Line(
+        line.trim_end_matches(['\r', '\n']).to_string(),
+    ))
 }
 
+#[cfg(unix)]
 struct RawModeGuard {
     fd: i32,
     original: libc::termios,
 }
 
+#[cfg(unix)]
 impl RawModeGuard {
     fn enter() -> io::Result<Self> {
         let fd = io::stdin().as_raw_fd();
@@ -652,6 +670,7 @@ impl RawModeGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         unsafe {
@@ -660,6 +679,7 @@ impl Drop for RawModeGuard {
     }
 }
 
+#[cfg(unix)]
 fn read_line_raw_tty(
     prompt: &str,
     ctx: &HintContext,
@@ -1000,6 +1020,7 @@ fn read_line_raw_tty(
     }
 }
 
+#[cfg(unix)]
 fn real_term_cols(fallback: usize) -> usize {
     let mut ws = MaybeUninit::<libc::winsize>::zeroed();
     let rc = unsafe { libc::ioctl(io::stdout().as_raw_fd(), libc::TIOCGWINSZ, ws.as_mut_ptr()) };
@@ -1018,6 +1039,7 @@ fn real_term_cols(fallback: usize) -> usize {
     fallback.max(20)
 }
 
+#[cfg(unix)]
 fn char_width(ch: char) -> usize {
     if ch.is_control() {
         0
@@ -1059,6 +1081,7 @@ pub fn compute_wrap_coords(
     (end_row, cur_row, cur_col)
 }
 
+#[cfg(unix)]
 fn clear_hints(
     out: &mut io::Stdout,
     prompt: &str,
@@ -1074,6 +1097,7 @@ fn clear_hints(
     out.flush().ok();
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscKey {
     Up,
@@ -1088,6 +1112,7 @@ enum EscKey {
 
 /// Reads exactly 1 unbuffered byte directly from the kernel fd (avoids `BufReader`/`StdinLock`
 /// buffering mismatch with `poll()` that causes arrow keys to print `[B[A[D[C`).
+#[cfg(unix)]
 fn read_raw_byte(fd: i32) -> io::Result<Option<u8>> {
     let mut b = 0u8;
     loop {
@@ -1107,6 +1132,7 @@ fn read_raw_byte(fd: i32) -> io::Result<Option<u8>> {
 
 /// Parses a CSI (`ESC [ ...`) or SS3 (`ESC O ...`) sequence directly from the raw fd.
 /// Returns `None` if no follow-up byte arrives within 40ms (i.e. bare `Esc` press).
+#[cfg(unix)]
 fn read_escape_key(fd: i32) -> Option<EscKey> {
     if !poll_readable(fd, 40) {
         return None;
@@ -1147,6 +1173,7 @@ fn read_escape_key(fd: i32) -> Option<EscKey> {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_csi_final(params: &[u8], final_byte: u8) -> EscKey {
     match final_byte {
         b'A' => EscKey::Up,
@@ -1165,6 +1192,7 @@ fn parse_csi_final(params: &[u8], final_byte: u8) -> EscKey {
     }
 }
 
+#[cfg(unix)]
 fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
     let mut pfd = libc::pollfd {
         fd,
@@ -1175,6 +1203,7 @@ fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
     rc > 0 && (pfd.revents & libc::POLLIN) != 0
 }
 
+#[cfg(unix)]
 fn truncate_plain(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();

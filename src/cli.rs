@@ -14,6 +14,7 @@ pub enum Command {
     Report,
     Diff,
     Rollback,
+    Update,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,7 @@ pub struct CliArgs {
     pub qa_gate: bool,
     pub fail_fast: bool,
     pub no_color: bool,
+    pub version: bool,
     pub help: bool,
 }
 
@@ -100,6 +102,7 @@ impl Default for CliArgs {
             qa_gate: false,
             fail_fast: false,
             no_color: false,
+            version: false,
             help: false,
         }
     }
@@ -166,6 +169,11 @@ impl CliArgs {
                     raw_args.remove(0);
                     explicit_subcommand = true;
                 }
+                "update" => {
+                    out.command = Command::Update;
+                    raw_args.remove(0);
+                    explicit_subcommand = true;
+                }
                 _ => {}
             }
         }
@@ -174,6 +182,7 @@ impl CliArgs {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "-h" | "--help" => out.help = true,
+                "-V" | "--version" => out.version = true,
                 "--config" => out.config = Some(PathBuf::from(next_value(&mut args, "--config")?)),
                 "--worktree" => {
                     out.worktree = Some(PathBuf::from(next_value(&mut args, "--worktree")?));
@@ -268,7 +277,7 @@ impl CliArgs {
             }
         }
 
-        if out.help {
+        if out.help || out.version {
             return Ok(out);
         }
 
@@ -299,8 +308,10 @@ impl CliArgs {
     }
 
     pub fn usage() -> &'static str {
-        "\
-QTR v0.4.0 · Built by QT LabX (qtlabx-relay)
+        concat!(
+            "QTR v",
+            env!("CARGO_PKG_VERSION"),
+            " · Built by QT LabX (qtlabx-relay)\n\
 Multi-Engine AI Coordinator — Dual (Codex + AGY) & AGY-Solo
 
 USAGE:
@@ -314,6 +325,7 @@ USAGE:
   qtr report   [--config FILE] [--worktree DIR] [--state-dir DIR] [--out FILE]
   qtr diff     [--worktree DIR] [--ref GIT_REF]
   qtr rollback [--worktree DIR] [--ref GIT_REF] [--execute]
+  qtr update                              (check latest GitHub Release & show update commands)
   qtr --config <FILE> [OPTIONS]   (backward-compatible alias for `run`)
 
 DEFAULT BEHAVIOR:
@@ -357,8 +369,10 @@ COMMON OPTIONS:
   --qa-gate              Run one fresh read-only AGY QA diff review before Lead review
   --fail-fast            Stop remaining checks on first failure during inner test loop
   --no-color             Disable ANSI terminal colors
+  -V, --version          Print version and exit
   -h, --help             Print this help text
 "
+        )
     }
 }
 

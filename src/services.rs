@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::error::{RunnerError, StopKind};
+use crate::platform::{open_private_write, resolve_executable, set_private_dir_permissions};
 use crate::sanitize::{redact_secrets, sanitize_and_truncate};
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per service log cap
@@ -67,7 +68,6 @@ struct ManagedService {
     spec: ServiceSpec,
     child: Child,
     pid: u32,
-    pgid: i32,
     log_path: PathBuf,
     started_at: Instant,
     state: ServiceState,
@@ -111,27 +111,7 @@ impl ManagedService {
         if self.state != ServiceState::Running {
             return;
         }
-        if self.pgid > 0 {
-            // Send SIGTERM to the entire service process group (`npm` -> `turbo` -> `vite`/`nest`).
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGTERM);
-            }
-        }
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.state = ServiceState::Stopped;
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        if self.pgid > 0 {
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::platform::terminate_child_tree(&mut self.child, 1500);
         self.state = ServiceState::Stopped;
     }
 }
@@ -240,7 +220,7 @@ impl ServiceManager {
                 format!("create services log dir {}: {e}", self.logs_dir.display()),
             )
         })?;
-        let _ = fs::set_permissions(&self.logs_dir, fs::Permissions::from_mode(0o700));
+        set_private_dir_permissions(&self.logs_dir);
 
         let safe_slug: String = spec
             .name
@@ -254,20 +234,15 @@ impl ServiceManager {
             })
             .collect();
         let log_path = self.logs_dir.join(format!("{safe_slug}.log"));
-        let log_file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&log_path)
-            .map_err(|e| {
-                RunnerError::new(
-                    StopKind::IoError,
-                    format!("open service log {}: {e}", log_path.display()),
-                )
-            })?;
+        let log_file = open_private_write(&log_path, true).map_err(|e| {
+            RunnerError::new(
+                StopKind::IoError,
+                format!("open service log {}: {e}", log_path.display()),
+            )
+        })?;
 
-        let mut cmd = Command::new(&spec.program);
+        let resolved_program = resolve_executable(&spec.program);
+        let mut cmd = Command::new(&resolved_program);
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
             .stdin(Stdio::null())
@@ -275,6 +250,7 @@ impl ServiceManager {
             .stderr(Stdio::piped());
 
         // Isolate the service into its own process group so stop_service kills the entire child tree.
+        #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
@@ -290,7 +266,6 @@ impl ServiceManager {
         })?;
 
         let pid = child.id();
-        let pgid = pid as i32;
         let log_writer = Arc::new(Mutex::new((log_file, 0u64)));
         let detected_urls = Arc::new(Mutex::new(Vec::<String>::new()));
 
@@ -315,7 +290,6 @@ impl ServiceManager {
             spec: spec.clone(),
             child,
             pid,
-            pgid,
             log_path: log_path.clone(),
             started_at: Instant::now(),
             state: ServiceState::Running,
@@ -434,8 +408,8 @@ impl ServiceManager {
         Ok((log_path.clone(), tail_log_file(&log_path, max_lines)))
     }
 
-    /// Opens a separate Linux terminal window running read-only `tail --pid=<pid> -n 80 -f <log>`.
-    /// Returns a human-readable confirmation or fallback command when no GUI terminal is available.
+    /// Opens a separate terminal window running read-only live log tailing where supported
+    /// (Linux terminals, macOS `Terminal.app`), or returns a safe manual command otherwise.
     pub fn popout_logs(&mut self, name: &str) -> Result<String, RunnerError> {
         let key = self
             .running
@@ -462,52 +436,98 @@ impl ServiceManager {
         };
 
         let log_str = log_path.display().to_string();
-        let has_display =
-            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
-        if !has_display {
-            return Ok(format!(
-                "No GUI display detected — run in another terminal: tail -n 80 -f {log_str}"
-            ));
-        }
 
-        let mut tail_args: Vec<String> =
-            vec!["tail".to_string(), "-n".to_string(), "80".to_string()];
-        if let Some(pid) = pid_opt {
-            tail_args.push(format!("--pid={pid}"));
-        }
-        tail_args.push("-f".to_string());
-        tail_args.push(log_str.clone());
-
-        let candidates: &[(&str, &[&str])] = &[
-            ("ptyxis", &["--"]),
-            ("gnome-terminal", &["--"]),
-            ("konsole", &["-e"]),
-            ("xfce4-terminal", &["--"]),
-            ("alacritty", &["-e"]),
-            ("kitty", &["--"]),
-            ("xterm", &["-e"]),
-        ];
-
-        for (term, prefix) in candidates {
-            if !bin_exists_on_path(term) {
-                continue;
-            }
-            let mut cmd = Command::new(term);
-            cmd.args(*prefix)
-                .args(&tail_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if cmd.spawn().is_ok() {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = pid_opt;
+            let quoted_path = crate::platform::posix_single_quote(&log_str);
+            let shell_cmd = format!("tail -n 80 -f {quoted_path}");
+            let script = format!(
+                "tell application \"Terminal\" to do script \"{}\"",
+                crate::platform::applescript_escape(&shell_cmd)
+            );
+            if crate::platform::bin_exists_on_path("osascript")
+                && Command::new("osascript")
+                    .args(["-e", &script])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+            {
                 return Ok(format!(
-                    "Opened live log viewer in `{term}` (auto-closes when `{key}` stops; log: {log_str})"
+                    "Opened live log viewer in macOS `Terminal.app` (log: {log_str})"
                 ));
             }
+            Ok(format!(
+                "Could not open Terminal.app — run manually: tail -n 80 -f {quoted_path}"
+            ))
         }
 
-        Ok(format!(
-            "No supported terminal emulator found — run manually: tail -n 80 -f {log_str}"
-        ))
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("DISPLAY").is_some();
+            if !has_display {
+                return Ok(format!(
+                    "No GUI display detected — run in another terminal: tail -n 80 -f {log_str}"
+                ));
+            }
+
+            let mut tail_args: Vec<String> =
+                vec!["tail".to_string(), "-n".to_string(), "80".to_string()];
+            if let Some(pid) = pid_opt {
+                tail_args.push(format!("--pid={pid}"));
+            }
+            tail_args.push("-f".to_string());
+            tail_args.push(log_str.clone());
+
+            let candidates: &[(&str, &[&str])] = &[
+                ("ptyxis", &["--"]),
+                ("gnome-terminal", &["--"]),
+                ("konsole", &["-e"]),
+                ("xfce4-terminal", &["--"]),
+                ("alacritty", &["-e"]),
+                ("kitty", &["--"]),
+                ("xterm", &["-e"]),
+            ];
+
+            for (term, prefix) in candidates {
+                if !crate::platform::bin_exists_on_path(term) {
+                    continue;
+                }
+                let mut cmd = Command::new(term);
+                cmd.args(*prefix)
+                    .args(&tail_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if cmd.spawn().is_ok() {
+                    return Ok(format!(
+                        "Opened live log viewer in `{term}` (auto-closes when `{key}` stops; log: {log_str})"
+                    ));
+                }
+            }
+
+            Ok(format!(
+                "No supported terminal emulator found — run manually: tail -n 80 -f {log_str}"
+            ))
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = pid_opt;
+            let quoted = crate::platform::powershell_single_quote(&log_str);
+            Ok(format!(
+                "Live pop-out on Windows — run in another PowerShell window: Get-Content -LiteralPath {quoted} -Tail 80 -Wait"
+            ))
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid_opt;
+            Ok(format!("Live log file: {log_str}"))
+        }
     }
 
     /// Formats a compact service inventory + live status section for Lead chat prompts.
@@ -777,17 +797,6 @@ pub fn tail_log_file(path: &Path, max_lines: usize) -> Vec<String> {
         .collect()
 }
 
-fn bin_exists_on_path(bin: &str) -> bool {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            if dir.join(bin).is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,8 +838,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn service_manager_starts_detects_url_redacts_logs_and_stops_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
         let root = std::env::temp_dir().join(format!(
             "qtr-svc-run-{}",
             SystemTime::now()

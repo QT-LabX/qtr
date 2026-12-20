@@ -2,6 +2,34 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.6.2] — 2026-12-20
+
+### Fixed
+- **Engine-aware `/limit` cards (`src/plan.rs`, `src/ui.rs`):** Dual mode shows both Lead and Dev cards labeled by actual active providers (`CODEX`, `AGY-LEAD`, `CLAUDE-LEAD`, `GEMINI-LEAD`); single-engine modes (`agy-solo`, `no-codex`) now render only the single active card via `single_limit_card`.
+
+## [0.6.1] — 2026-12-20
+
+### Fixed
+- **Live animated spinner for `/limit` (`src/plan.rs`):** Replaced the static `⠋` print during `fetching live AGY account quota…` with the animated `StartupSpinner` (80ms frame ticks + live elapsed seconds + clean erase on finish/drop).
+
+## [0.6.0] — 2026-12-20
+
+### Added
+- **Update Notifier, `/update`, & `qtr --version` (`src/update.rs`, `src/cli.rs`, `src/shell.rs`):**
+  - 24-hour cached, non-blocking background check against `https://api.github.com/repos/QT-LabX/qtr/releases/latest` (zero telemetry, strict HTTPS via `curl`, skipped in `--dry-run`/CI/non-TTY, opt-out via `QTR_NO_UPDATE_CHECK=1`).
+  - Calm one-line startup update banner when a newer semver GitHub Release is published.
+  - Added `/update`, `qtr update`, and `-V` / `--version` with safe copy-paste update commands (`SHA256SUMS.txt`, `cargo install --git ... --tag`, `git pull && cargo build --release`); never auto-overwrites binaries.
+- **Automated 3-OS GitHub Release Workflow (`.github/workflows/release.yml`):**
+  - Pushing a `v*` tag builds native Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) archives, generates `SHA256SUMS.txt`, and publishes a GitHub Release with auto-generated notes.
+
+## [0.5.0] — 2026-12-20
+
+### Added
+- **Cross-Platform Support & 3-OS CI Matrix (`src/platform.rs`, `.github/workflows/ci.yml`):**
+  - Scoped `libc` strictly to `[target.'cfg(unix)'.dependencies]`; added `#[cfg(unix)]` / `#[cfg(windows)]` / `#[cfg(target_os = "macos")]` helpers for private state files, `LOCALAPPDATA`/`APPDATA`/`USERPROFILE` directories, Windows `PATHEXT` shim resolution (`codex.cmd`, `npm.cmd`, `flutter.bat`), `taskkill /T /F /PID` tree cleanup, macOS `Terminal.app` (`osascript`) live log pop-out without GNU `tail --pid`, and non-Unix prompt fallback.
+  - Upgraded `.github/workflows/ci.yml` to `ubuntu-latest`, `macos-latest`, and `windows-latest` matrix.
+- **Single-Source Versioning:** CLI help, hero banners, `/help`, and `QTR-REPORT.md` now derive `v<version>` directly from `Cargo.toml` (`CARGO_PKG_VERSION`).
+
 ## [0.4.0] — 2026-12-20
 
 ### Added

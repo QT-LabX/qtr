@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{RunnerError, StopKind};
+use crate::platform::{open_private_write, set_private_dir_permissions};
 use crate::sanitize::{redact_secrets, sanitize_and_truncate};
 
 const MEMORY_SCHEMA_VERSION: u32 = 1;
@@ -119,24 +119,18 @@ impl RepoMemory {
                 format!("create state dir {}: {e}", state_dir.display()),
             )
         })?;
-        let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        set_private_dir_permissions(state_dir);
         let path = Self::file_path(state_dir);
         let tmp_path = state_dir.join(format!("{MEMORY_FILE_NAME}.tmp.{}", std::process::id()));
         let json = serde_json::to_string_pretty(self).map_err(|e| {
             RunnerError::new(StopKind::IoError, format!("serialize repo memory: {e}"))
         })?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|e| {
-                RunnerError::new(
-                    StopKind::IoError,
-                    format!("open {}: {e}", tmp_path.display()),
-                )
-            })?;
+        let mut file = open_private_write(&tmp_path, true).map_err(|e| {
+            RunnerError::new(
+                StopKind::IoError,
+                format!("open {}: {e}", tmp_path.display()),
+            )
+        })?;
         file.write_all(json.as_bytes()).map_err(|e| {
             RunnerError::new(
                 StopKind::IoError,

@@ -1,12 +1,13 @@
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cli::CliArgs;
 use crate::config::{
-    AgyConfig, AgyLeadConfig, Budgets, CheckCommand, CodexConfig, Config, EngineConfig, EngineMode,
-    EnginePreferences, GenericCliConfig, LeadProvider, MilestoneConfig, default_state_dir,
+    AgyConfig, AgyLeadConfig, Budgets, CheckCommand, CodexConfig, Config, DevProvider,
+    EngineConfig, EngineMode, EnginePreferences, GenericCliConfig, LeadProvider, MilestoneConfig,
+    default_state_dir,
 };
 use crate::detect::{detect_project_stack, format_detected_checks_for_prompt};
 use crate::engine::{LeadBackend, LeadEngine, LeadRequest};
@@ -17,7 +18,7 @@ use crate::sanitize::sanitize_and_truncate;
 use crate::schemas::{parse_codex_plan_turn, write_schema_files};
 use crate::skills::{find_skill, format_skill_prompt_section};
 use crate::state::{Checkpoint, find_latest_checkpoint, make_run_id};
-use crate::ui::{AgentAccent, AgentMeterCard, Tone, Ui};
+use crate::ui::{AgentAccent, AgentMeterCard, StartupSpinner, Tone, Ui};
 
 pub fn resolve_worktree_and_branch(
     args: &CliArgs,
@@ -583,19 +584,9 @@ pub fn run_limits(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
         } else {
             cwd.as_path()
         };
-        if io::stdout().is_terminal() {
-            print!(
-                "  {} {}",
-                ui.brand("⠋"),
-                ui.muted("fetching live AGY account quota…")
-            );
-            let _ = io::stdout().flush();
-        }
+        let spinner = StartupSpinner::start(ui, "fetching live AGY account quota…");
         let fetched = fetch_agy_quota(&agy_bin, dir, Duration::from_secs(35));
-        if io::stdout().is_terminal() {
-            print!("\r\x1b[2K");
-            let _ = io::stdout().flush();
-        }
+        spinner.finish();
         Some(fetched)
     } else {
         latest_cp
@@ -631,37 +622,25 @@ pub fn run_limits(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
     }
     ui.header(mode_label, tone, &header_meta);
 
-    let left = if engine_mode == EngineMode::AgySolo {
-        AgentMeterCard {
-            title: "AGY-LEAD".to_string(),
-            subtitle: format!("{} (PLAN/RO)", agy_lead_model.to_uppercase()),
-            accent: AgentAccent::AgyLead,
-            calls_used: codex_calls,
-            calls_cap: cfg_opt.as_ref().map(|c| {
-                c.budgets.max_codex_plans
-                    + c.budgets.max_codex_reviews_per_milestone * c.milestones.len() as u32
-            }),
-            tokens_reported: total_tokens,
-            tokens_cap: cfg_opt.as_ref().and_then(|c| c.budgets.max_reported_tokens),
-            quota: None,
-            quota_hint: "shares AGY quota pool".to_string(),
-        }
-    } else {
-        AgentMeterCard {
-            title: "CODEX".to_string(),
-            subtitle: codex_model.to_uppercase(),
-            accent: AgentAccent::Codex,
-            calls_used: codex_calls,
-            calls_cap: cfg_opt.as_ref().map(|c| {
-                c.budgets.max_codex_plans
-                    + c.budgets.max_codex_reviews_per_milestone * c.milestones.len() as u32
-            }),
-            tokens_reported: total_tokens,
-            tokens_cap: cfg_opt.as_ref().and_then(|c| c.budgets.max_reported_tokens),
-            quota: codex_quota,
-            quota_hint: "not exposed by CLI".to_string(),
-        }
-    };
+    let saved_prefs = EnginePreferences::load(&state_dir);
+    let lead_provider = args
+        .lead_provider
+        .as_deref()
+        .and_then(|s| LeadProvider::parse_str(s).ok())
+        .or_else(|| cfg_opt.as_ref().map(|c| c.engine.lead_provider))
+        .or_else(|| saved_prefs.as_ref().and_then(|p| p.lead_provider))
+        .unwrap_or(match engine_mode {
+            EngineMode::AgySolo => LeadProvider::Agy,
+            _ => LeadProvider::Codex,
+        });
+    let dev_provider = args
+        .dev_provider
+        .as_deref()
+        .and_then(|s| DevProvider::parse_str(s).ok())
+        .or_else(|| cfg_opt.as_ref().map(|c| c.engine.dev_provider))
+        .or_else(|| saved_prefs.as_ref().and_then(|p| p.dev_provider))
+        .unwrap_or(DevProvider::Agy);
+
     let buckets = agy_quota
         .as_ref()
         .map(|q| q.buckets.clone())
@@ -670,7 +649,11 @@ pub fn run_limits(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
         title: if engine_mode == EngineMode::AgySolo {
             "AGY-DEV".to_string()
         } else {
-            "AGY".to_string()
+            match dev_provider {
+                DevProvider::Agy => "AGY".to_string(),
+                DevProvider::Claude => "CLAUDE".to_string(),
+                DevProvider::Gemini => "GEMINI".to_string(),
+            }
         },
         subtitle: agy_model.to_uppercase(),
         accent: AgentAccent::Agy,
@@ -683,7 +666,56 @@ pub fn run_limits(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
         quota: agy_quota,
         quota_hint: "pass --execute to query".to_string(),
     };
-    ui.limits_panel(&left, &right);
+
+    if engine_mode == EngineMode::Dual {
+        let (lead_title, lead_subtitle, lead_accent, lead_quota, lead_hint) = match lead_provider {
+            LeadProvider::Codex => (
+                "CODEX".to_string(),
+                codex_model.to_uppercase(),
+                AgentAccent::Codex,
+                codex_quota,
+                "not exposed by CLI".to_string(),
+            ),
+            LeadProvider::Agy => (
+                "AGY-LEAD".to_string(),
+                format!("{} (PLAN/RO)", agy_lead_model.to_uppercase()),
+                AgentAccent::AgyLead,
+                None,
+                "shares AGY quota pool".to_string(),
+            ),
+            LeadProvider::Claude => (
+                "CLAUDE-LEAD".to_string(),
+                "PLAN MODE (RO)".to_string(),
+                AgentAccent::Codex,
+                None,
+                "not exposed by CLI".to_string(),
+            ),
+            LeadProvider::Gemini => (
+                "GEMINI-LEAD".to_string(),
+                "SANDBOX (RO)".to_string(),
+                AgentAccent::Codex,
+                None,
+                "not exposed by CLI".to_string(),
+            ),
+        };
+        let left = AgentMeterCard {
+            title: lead_title,
+            subtitle: lead_subtitle,
+            accent: lead_accent,
+            calls_used: codex_calls,
+            calls_cap: cfg_opt.as_ref().map(|c| {
+                c.budgets.max_codex_plans
+                    + c.budgets.max_codex_reviews_per_milestone * c.milestones.len() as u32
+            }),
+            tokens_reported: total_tokens,
+            tokens_cap: cfg_opt.as_ref().and_then(|c| c.budgets.max_reported_tokens),
+            quota: lead_quota,
+            quota_hint: lead_hint,
+        };
+        ui.limits_panel(&left, &right);
+    } else {
+        ui.single_limit_card(&right);
+    }
     if !buckets.is_empty() {
         ui.quota_buckets_card(&buckets);
     }
