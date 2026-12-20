@@ -143,6 +143,12 @@ pub fn changed_paths(worktree: &Path) -> Result<Vec<String>, RunnerError> {
 /// sandboxes) so Lead & sub-agents have verified Git state even on linked Git worktrees whose
 /// `.git` pointer resides outside the sandboxed directory.
 pub fn coordinator_git_snapshot(worktree: &Path) -> String {
+    if detect_repo_root(worktree).is_err() {
+        return format!(
+            "Coordinator-Verified Workspace Status: `{}` is NOT a Git repository yet (greenfield/non-Git workspace). Planning, scaffolding, implementation, builds, and tests are all supported; run `git init` whenever you want Git tracking.",
+            worktree.display()
+        );
+    }
     let sections: &[(&str, &[&str])] = &[
         ("status -sb", &["status", "-sb"]),
         ("branch -vv", &["branch", "-vv"]),

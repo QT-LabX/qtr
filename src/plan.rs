@@ -39,6 +39,37 @@ pub fn resolve_worktree_and_branch(
     Ok((worktree, branch, state_dir))
 }
 
+/// Resolves a Git repository if available, OR gracefully falls back to the target directory
+/// itself (`is_git = false`, `branch = "(no-git)"`) so interactive `qtr` can launch from any
+/// empty or greenfield folder without requiring `git init` first.
+pub fn resolve_workspace_or_git(
+    args: &CliArgs,
+) -> Result<(PathBuf, String, PathBuf, bool), RunnerError> {
+    if let Ok((wt, br, sd)) = resolve_worktree_and_branch(args) {
+        return Ok((wt, br, sd, true));
+    }
+    let cwd = std::env::current_dir().map_err(|e| {
+        RunnerError::new(StopKind::PreflightFailed, format!("cannot read cwd: {e}"))
+    })?;
+    let start = args.worktree.as_deref().unwrap_or(cwd.as_path());
+    if !start.is_dir() {
+        return Err(RunnerError::new(
+            StopKind::PreflightFailed,
+            format!("workspace directory does not exist: {}", start.display()),
+        ));
+    }
+    let workspace = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let branch = args
+        .branch
+        .clone()
+        .unwrap_or_else(|| "(no-git)".to_string());
+    let state_dir = args
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| default_state_dir(&workspace));
+    Ok((workspace, branch, state_dir, false))
+}
+
 pub fn run_init(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
     let (worktree, branch, state_dir) = resolve_worktree_and_branch(args)?;
     let out_path = args

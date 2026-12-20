@@ -2,6 +2,24 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.12.2] — 2026-12-20
+
+### Fixed
+- **Codex non-Git / greenfield compatibility (`src/workflow.rs`):** `build_codex_args` now passes `--skip-git-repo-check` when running outside a Git repository (via `detect_repo_root(worktree).is_err()`), so `dual` mode (Codex + AGY) works cleanly in empty/greenfield folders instead of crashing.
+- **Removed conflicting AGY hard wall-clock `--print-timeout` (`src/engine.rs`, `src/chat.rs`, `src/workflow.rs`):** Passes `--print-timeout 0s` so AGY does not prematurely kill active long-running builds/tests/audits; QTR's activity-based idle watchdog (`src/process.rs`) terminates only genuinely stuck/unresponsive runs.
+
+## [0.12.1] — 2026-12-20
+
+### Fixed / Improved
+- **Sub-agent prompt truncation cap raised (`src/chat.rs`):** Added `SUBAGENT_TASK_MAX_BYTES = 6000` (was hardcoded `1800`) for initial briefs, follow-up messages (both resumed and fallback), and permission-retry revised tasks so multi-step instructions no longer get cut off mid-task.
+- **Writer-then-verifier sequencing rules (`src/chat.rs`):** Added explicit `SEQUENCING RULE` instructions in both initial chat (`discuss_with_agy`) and follow-up debate prompts so Lead does not run a verifier/QA agent in parallel against a file still being created or edited by a writer agent in the same round.
+
+## [0.12.0] — 2026-12-20
+
+### Added / Improved
+- **Greenfield / Non-Git Workspace Launch (`src/plan.rs`, `src/shell/mod.rs`, `src/git.rs`):** Interactive `qtr` now opens cleanly from ANY folder (even an empty non-Git directory like `~/Documents/test`) via `resolve_workspace_or_git`, showing `Workspace (greenfield · no git yet)` and clean `/git` status — no `git init` required to start planning, scaffolding, building, and testing!
+- **AI-Controlled Dynamic Rounds up to 12 (`src/chat.rs`, `src/prompt.rs`):** Raised `MAX_DEBATE_ROUNDS` from `5` → `12` so Lead dynamically chooses how many build/QA/audit rounds (1–12) a task needs, stopping early as soon as `done: true`, alongside automatic per-sub-agent skill routing.
+
 ## [0.11.0] — 2026-12-20
 
 ### Added / Fixed

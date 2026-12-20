@@ -417,7 +417,7 @@ pub fn build_agy_lead_args(
     schema_path: &Path,
     prompt: &str,
     lead_conversation_id: Option<&str>,
-    timeout: Duration,
+    _timeout: Duration,
 ) -> Vec<String> {
     let mut args = vec![
         "--print".to_string(),
@@ -433,8 +433,9 @@ pub fn build_agy_lead_args(
         "--mode".to_string(),
         "plan".to_string(),
         "--sandbox".to_string(),
+        // Disable AGY's hard wall-clock print timeout; QTR's activity-based idle watchdog handles real hangs.
         "--print-timeout".to_string(),
-        format!("{}s", timeout.as_secs().max(1)),
+        "0s".to_string(),
     ];
     if let Some(cid) = lead_conversation_id
         && !cid.trim().is_empty()
@@ -483,5 +484,32 @@ mod tests {
         assert!(args.iter().any(|a| a == "--sandbox"));
         assert!(!args.iter().any(|a| a.contains("dangerously")));
         assert!(!args.iter().any(|a| a == "--conversation"));
+        let timeout_idx = args.iter().position(|a| a == "--print-timeout").unwrap();
+        assert_eq!(args[timeout_idx + 1], "0s");
+    }
+
+    #[test]
+    fn codex_args_skip_git_repo_check_outside_git_repo() {
+        let dir = std::env::temp_dir().join(format!("qtr-non-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg: Config = toml::from_str(
+            r#"
+worktree_path = "/tmp/non-git"
+expected_branch = "main"
+state_dir = "/tmp/non-git-state"
+milestones = []
+"#,
+        )
+        .unwrap();
+        let args = build_codex_args(
+            &cfg,
+            "gpt-5",
+            &dir,
+            Path::new("/tmp/schema.json"),
+            Path::new("/tmp/last.json"),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(args.iter().any(|a| a == "--skip-git-repo-check"));
     }
 }

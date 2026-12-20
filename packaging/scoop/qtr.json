@@ -1,11 +1,11 @@
 {
-  "version": "0.11.0",
+  "version": "0.12.2",
   "description": "Bounded, multi-engine AI CLI coordinator (Codex, AGY, Claude, Gemini)",
   "homepage": "https://github.com/QT-LabX/qtr",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/QT-LabX/qtr/releases/download/v0.11.0/qtr-v0.11.0-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/QT-LabX/qtr/releases/download/v0.12.2/qtr-v0.12.2-x86_64-pc-windows-msvc.zip",
       "hash": "REPLACE_WITH_WINDOWS_X86_64_SHA256"
     }
   },

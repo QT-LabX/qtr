@@ -1991,6 +1991,9 @@ pub fn build_codex_args(
         "--output-last-message".to_string(),
         last_msg_path.display().to_string(),
     ];
+    if crate::git::detect_repo_root(worktree).is_err() {
+        args.push("--skip-git-repo-check".to_string());
+    }
     if cfg.codex.ephemeral {
         args.push("--ephemeral".to_string());
     }
@@ -2014,7 +2017,7 @@ pub fn build_agy_args(
     schema_path: &Path,
     prompt: &str,
     conversation_id: Option<&str>,
-    timeout: Duration,
+    _timeout: Duration,
 ) -> Vec<String> {
     let mut args = vec![
         "--print".to_string(),
@@ -2030,8 +2033,9 @@ pub fn build_agy_args(
         "--mode".to_string(),
         cfg.agy.mode.clone(),
         "--sandbox".to_string(),
+        // Disable AGY's hard wall-clock print timeout; QTR's activity-based idle watchdog handles real hangs.
         "--print-timeout".to_string(),
-        format!("{}s", timeout.as_secs().max(1)),
+        "0s".to_string(),
     ];
     if let Some(cid) = conversation_id
         && !cid.trim().is_empty()

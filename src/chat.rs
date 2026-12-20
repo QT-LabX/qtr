@@ -26,12 +26,13 @@ use crate::skills::{
 use crate::state::make_run_id;
 use crate::ui::{SubagentVisualState, Tone, Ui};
 
-pub const MAX_DEBATE_ROUNDS: u32 = 5;
+pub const MAX_DEBATE_ROUNDS: u32 = 12;
 pub const MAX_SUBAGENTS: usize = 6;
 pub const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_PARALLEL_SUBAGENTS: usize = 3;
 const AGY_REPLY_MAX_BYTES: usize = 6500;
 const CODEX_SYNTH_NOTE_MAX_BYTES: usize = 6000;
+const SUBAGENT_TASK_MAX_BYTES: usize = 6000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalPolicy {
@@ -316,7 +317,7 @@ IMPORTANT RULES:\n\
 Task:\n{}",
                 sanitize_and_truncate(&b.name, 48),
                 sanitize_and_truncate(&b.role, 80),
-                sanitize_and_truncate(&b.task, 1800)
+                sanitize_and_truncate(&b.task, SUBAGENT_TASK_MAX_BYTES)
             );
             SubagentTask {
                 index: i + 1,
@@ -368,7 +369,7 @@ pub fn run_parallel_agy_followups(
 Never use Sinhala Unicode script (U+0D80-U+0DFF); use plain English or Singlish (Latin letters).\n\
 Challenge assumptions, fill gaps, and reply concisely (<= 200 words) in plain text.\n\n\
 Lead asks:\n{}",
-                sanitize_and_truncate(&fu.message, 1800)
+                sanitize_and_truncate(&fu.message, SUBAGENT_TASK_MAX_BYTES)
             )
         } else {
             format!(
@@ -379,7 +380,7 @@ Lead follow-up:\n{}",
                 sanitize_and_truncate(&prev.name, 48),
                 sanitize_and_truncate(&prev.role, 80),
                 sanitize_and_truncate(&prev.reply, 3200),
-                sanitize_and_truncate(&fu.message, 1800)
+                sanitize_and_truncate(&fu.message, SUBAGENT_TASK_MAX_BYTES)
             )
         };
         tasks.push(SubagentTask {
@@ -760,7 +761,8 @@ pub fn run_lead_debate_step(
         format!(
             "Multi-round debate skill protocol:\n\
 - If important gaps, contradictions, missing QA/theme/security checks, or deeper questions remain, return action=\"follow_up\" with 1 targeted follow-up message per relevant sub-agent using ONLY these valid indices: [{}]. Do NOT invent indices that do not exist. Do NOT summarize prematurely!\n\
-- Only return action=\"conclude\" early if every critical question is already completely resolved.\n\
+- SEQUENCING RULE: If a writer/builder sub-agent created or edited a file in this round, send a targeted follow_up ONLY to the verifier/QA sub-agent in the next round to re-check the final saved file (do NOT edit and verify the exact same file simultaneously in parallel).\n\
+- Only return action=\"conclude\" early if every critical question is already completely resolved and final artifacts are verified.\n\
 - LANGUAGE RULE: Never use Sinhala Unicode script (U+0D80-U+0DFF). ALWAYS write Singlish in plain English/Latin letters (or English), never Sinhala script.",
             valid_indices.join(", ")
         )
@@ -872,7 +874,7 @@ pub fn retry_single_agy_subagent(
         sanitize_and_truncate(&prev.name, 48),
         sanitize_and_truncate(&prev.role, 80),
         no_tools_rule,
-        sanitize_and_truncate(revised_task, 1800)
+        sanitize_and_truncate(revised_task, SUBAGENT_TASK_MAX_BYTES)
     );
 
     println!(
@@ -948,8 +950,9 @@ fn invoke_agy_subagent(
         "--mode".to_string(),
         mode.to_string(),
         "--sandbox".to_string(),
+        // Disable AGY's hard wall-clock print timeout; QTR's activity-based idle watchdog handles real hangs.
         "--print-timeout".to_string(),
-        format!("{}s", timeout_secs.max(1)),
+        "0s".to_string(),
     ];
     if let Some(cid) = conversation_id
         && !cid.trim().is_empty()
@@ -1162,7 +1165,7 @@ LANGUAGE RULE: Never use Sinhala Unicode script (U+0D80-U+0DFF). When replying i
 MEMORY RULE: If Persistent Repo Memory below contains prior turns, audits, or decisions from earlier sessions on this repository, use them directly when answering recall questions instead of claiming you have no history.
 Choose exactly one `action` in strict JSON (always include `service_names`, use `[]` when not starting/stopping services):
 - \"reply\": normal conversation or clarifying Q&A (rounds=null, subagents=[], service_names=[]).
-- \"discuss_with_agy\": when the owner wants you to discuss, review, audit, debate, or (when Session Access is edit/auto/full) create reports / apply scoped fixes with AGY sub-agents. Return 1 to {MAX_SUBAGENTS} focused `subagents` briefs (each with short slug `name`, `role`, `task`, optional `skill` ID from the enabled Skill Routing list above or `null`, and optional concise `skill_note` explaining HOW that agent should apply the skill or `null`). Set `rounds` between 1 and 5, service_names=[].
+- \"discuss_with_agy\": when the owner wants you to discuss, review, audit, debate, or (when Session Access is edit/auto/full) scaffold greenfield projects, create reports, or apply scoped fixes & QA loops with AGY sub-agents. Return 1 to {MAX_SUBAGENTS} focused `subagents` briefs (each with short slug `name`, `role`, `task`, optional `skill` ID from the enabled Skill Routing list above or `null`, and optional concise `skill_note` explaining HOW that agent should apply the skill or `null`). YOU decide `rounds` dynamically between 1 and {MAX_DEBATE_ROUNDS} based on task complexity (e.g., 1-2 for quick checks, 3-6 for audits/fixes, 6-12 for full greenfield build + test + QA + re-audit loops; stop early as soon as done), service_names=[]. SEQUENCING RULE: Round 1 sub-agents run in parallel! Never assign a verifier/QA agent to inspect a brand-new or edited deliverable in the same round as the writer producing it — have the writer finish first in Round 1 (leaving the verifier idle or doing independent read-only checks), then dispatch verification in a follow-up round after the file is written.
 - \"build_plan\": when the owner asks to start coding/building a formal multi-milestone roadmap after discussion (rounds=null, subagents=[], service_names=[]).
 - \"start_service\": when the owner asks to run/start a local web app, frontend, backend, or dev server! Put exact detected service name(s) in `service_names` (e.g. `[\"frontend\"]` or `[\"backend\", \"frontend\"]` or `[\"dev\"]`). QTR will ask owner confirmation (or auto-approve in `full` mode), launch in a background process group without blocking chat, check startup health/URL, and capture logs! (rounds=null, subagents=[]).
 - \"stop_service\": when the owner asks to stop/close running background dev server(s) (e.g. `service_names: [\"all\"]` or `[\"frontend\"]`). QTR cleanly terminates the process group(s). (rounds=null, subagents=[]).\n\n\

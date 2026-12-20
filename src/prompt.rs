@@ -127,13 +127,13 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         cmd: "/discuss",
         display: "/discuss [N] [topic]",
-        desc: "Multi-round debate (1-5) with AGY sub-agents",
+        desc: "AI-led multi-round loop (1-12) with AGY sub-agents",
         takes_arg: true,
     },
     CommandSpec {
         cmd: "/rounds",
-        display: "/rounds <1-5>",
-        desc: "Set default max debate rounds",
+        display: "/rounds <1-12>",
+        desc: "Set default max AI loop rounds (AI decides up to 12)",
         takes_arg: true,
     },
     CommandSpec {

@@ -431,3 +431,53 @@ fn audit_fixes_enforce_nested_env_diff_cap_tamper_block_and_repeat_doctor_fix() 
         assert!(!env.state.join("preferences.toml").exists());
     }
 }
+
+#[test]
+fn interactive_shell_opens_cleanly_in_empty_non_git_folder() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = std::env::temp_dir().join(format!(
+        "qtr-nongit-empty-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let state = root.join("state");
+    let empty_ws = root.join("empty-project");
+    fs::create_dir_all(&empty_ws).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qtr"))
+        .args([
+            "--worktree",
+            empty_ws.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--dry-run",
+            "--no-color",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn qtr in non-git dir");
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "/git");
+        let _ = writeln!(stdin, "/quit");
+    }
+    let out = child.wait_with_output().expect("wait qtr");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "qtr should open cleanly in non-git folder!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("greenfield"), "stdout: {stdout}");
+    assert!(stdout.contains("NOT a Git repository"), "stdout: {stdout}");
+
+    let _ = fs::remove_dir_all(&root);
+}

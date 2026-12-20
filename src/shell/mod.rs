@@ -33,7 +33,7 @@ use crate::error::RunnerError;
 use crate::git;
 use crate::limits::fetch_agy_models;
 use crate::memory::{MemoryKind, RepoMemory};
-use crate::plan::{resolve_worktree_and_branch, run_init, run_limits, run_plan, run_status};
+use crate::plan::{resolve_workspace_or_git, run_init, run_limits, run_plan, run_status};
 use crate::process::{clear_interrupted, run_command_bounded};
 use crate::prompt::{LineInput, read_line_with_hints};
 use crate::providers::{CliKind, DetectedCli, discover_installed_clis};
@@ -57,7 +57,7 @@ use crate::workflow;
 /// multi-round looping discussions, reusable skill packs, and built-in tools.
 pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
     let boot_spinner = StartupSpinner::start(ui, "initializing workspace & git context…");
-    let (worktree, branch, state_dir) = resolve_worktree_and_branch(base_args)?;
+    let (worktree, branch, state_dir, is_git_repo) = resolve_workspace_or_git(base_args)?;
 
     // Interactive `qtr` starts LIVE by default (no `--execute` needed).
     // Pass `--dry-run` (or type `/dry` / `/exec off`) to switch to offline dry-run.
@@ -329,8 +329,15 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
         &engine_label,
         &[
             (
-                "Repo",
-                format!("{}  (branch {})", worktree.display(), branch),
+                if is_git_repo { "Repo" } else { "Workspace" },
+                if is_git_repo {
+                    format!("{}  (branch {})", worktree.display(), branch)
+                } else {
+                    format!(
+                        "{}  (greenfield · no git yet — run `git init` anytime)",
+                        worktree.display()
+                    )
+                },
             ),
             ("Engine", format!("{engine_label}  ·  {cli_line}")),
             (

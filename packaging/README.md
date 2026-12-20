@@ -4,7 +4,7 @@
 
 ```bash
 # Latest tagged release
-cargo install --git https://github.com/QT-LabX/qtr.git --tag v0.11.0 --force
+cargo install --git https://github.com/QT-LabX/qtr.git --tag v0.12.2 --force
 
 # From a local clone
 cargo install --path . --force
