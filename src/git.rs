@@ -505,6 +505,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn candidate_identity_detects_worktree_and_index_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "qtr-candidate-{}-{}",
+            std::process::id(),
+            crate::state::make_run_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "QTR Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "QTR Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("file"), "original").unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "-qm", "initial"]);
+        let head = run_git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(dir.join("file"), "first").unwrap();
+        let before = candidate_identity(&dir, head.trim()).unwrap();
+        std::fs::write(dir.join("file"), "second").unwrap();
+        let after = candidate_identity(&dir, head.trim()).unwrap();
+        assert_ne!(before, after);
+        git(&["add", "file"]);
+        assert_ne!(after, candidate_identity(&dir, head.trim()).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn allowed_path_matching_is_strict() {
         let allowed = vec!["src/".to_string(), "README.md".to_string()];
         assert!(path_is_allowed("src/lib.rs", &allowed));
