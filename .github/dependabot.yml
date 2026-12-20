@@ -9,3 +9,6 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # `dtolnay/rust-toolchain@1.88` pins our MSRV check, not an action release version.
+      - dependency-name: "dtolnay/rust-toolchain"

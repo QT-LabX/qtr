@@ -104,6 +104,7 @@ pub fn config_base_dir() -> Option<PathBuf> {
 }
 
 /// Checks whether a binary exists on `PATH` (including `PATHEXT` shims on Windows).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn bin_exists_on_path(bin: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;

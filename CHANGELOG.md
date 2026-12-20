@@ -2,6 +2,12 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.7.1] — 2026-12-20
+
+### Fixed
+- **Windows CI Clippy (`src/platform.rs`):** Marked `bin_exists_on_path` `#[cfg_attr(windows, allow(dead_code))]` since it is only used by Unix terminal pop-out paths (`macos` / Linux).
+- **Dependabot MSRV pin (`.github/dependabot.yml`):** Ignored `dtolnay/rust-toolchain` so Dependabot stops bumping the pinned `@1.88` MSRV toolchain ref.
+
 ## [0.7.0] — 2026-12-20
 
 Phase 1 of `docs/AUDIT-AND-ROADMAP.md` (stabilize).
