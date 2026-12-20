@@ -1,0 +1,886 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::error::{RunnerError, StopKind};
+use crate::sanitize::{redact_secrets, sanitize_and_truncate};
+
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per service log cap
+const DEFAULT_READINESS_MS: u64 = 5500;
+
+#[derive(Debug, Clone)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub rel_cwd: String,
+    pub expected_port: Option<u16>,
+}
+
+impl ServiceSpec {
+    pub fn command_display(&self) -> String {
+        if self.args.is_empty() {
+            self.program.clone()
+        } else {
+            format!("{} {}", self.program, self.args.join(" "))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    Running,
+    Exited(Option<i32>),
+    Stopped,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceStatus {
+    pub name: String,
+    pub command: String,
+    pub state: ServiceState,
+    pub pid: Option<u32>,
+    pub uptime_secs: u64,
+    pub detected_urls: Vec<String>,
+    pub log_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct StartOutcome {
+    pub status: ServiceStatus,
+    pub recent_logs: Vec<String>,
+    pub ready_probe: String,
+}
+
+struct ManagedService {
+    spec: ServiceSpec,
+    child: Child,
+    pid: u32,
+    pgid: i32,
+    log_path: PathBuf,
+    started_at: Instant,
+    state: ServiceState,
+    detected_urls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ManagedService {
+    fn refresh_state(&mut self) {
+        if self.state != ServiceState::Running {
+            return;
+        }
+        if let Ok(Some(exit)) = self.child.try_wait() {
+            self.state = ServiceState::Exited(exit.code());
+        }
+    }
+
+    fn snapshot(&mut self) -> ServiceStatus {
+        self.refresh_state();
+        let urls = self
+            .detected_urls
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        ServiceStatus {
+            name: self.spec.name.clone(),
+            command: self.spec.command_display(),
+            state: self.state,
+            pid: if self.state == ServiceState::Running {
+                Some(self.pid)
+            } else {
+                None
+            },
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            detected_urls: urls,
+            log_path: self.log_path.clone(),
+        }
+    }
+
+    fn terminate(&mut self) {
+        self.refresh_state();
+        if self.state != ServiceState::Running {
+            return;
+        }
+        if self.pgid > 0 {
+            // Send SIGTERM to the entire service process group (`npm` -> `turbo` -> `vite`/`nest`).
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.state = ServiceState::Stopped;
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if self.pgid > 0 {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.state = ServiceState::Stopped;
+    }
+}
+
+/// Coordinates background dev servers in dedicated Unix process groups, with secret-redacted
+/// log capture, startup readiness probing, and automatic cleanup on `Drop`.
+pub struct ServiceManager {
+    worktree: PathBuf,
+    logs_dir: PathBuf,
+    catalog: Vec<ServiceSpec>,
+    running: BTreeMap<String, ManagedService>,
+}
+
+impl ServiceManager {
+    pub fn new(worktree: &Path, state_dir: &Path) -> Self {
+        let catalog = discover_services(worktree);
+        Self {
+            worktree: worktree.to_path_buf(),
+            logs_dir: state_dir.join("services"),
+            catalog,
+            running: BTreeMap::new(),
+        }
+    }
+
+    pub fn refresh_catalog(&mut self) {
+        self.catalog = discover_services(&self.worktree);
+    }
+
+    pub fn catalog(&self) -> &[ServiceSpec] {
+        &self.catalog
+    }
+
+    pub fn find_spec(&self, name: &str) -> Option<&ServiceSpec> {
+        let needle = name.trim().to_ascii_lowercase();
+        self.catalog
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&needle))
+    }
+
+    pub fn active_count(&mut self) -> usize {
+        let mut count = 0;
+        for svc in self.running.values_mut() {
+            svc.refresh_state();
+            if svc.state == ServiceState::Running {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn statuses(&mut self) -> Vec<ServiceStatus> {
+        let mut out = Vec::new();
+        for svc in self.running.values_mut() {
+            out.push(svc.snapshot());
+        }
+        out
+    }
+
+    pub fn get_status(&mut self, name: &str) -> Option<ServiceStatus> {
+        let key = self
+            .running
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name.trim()))
+            .cloned()?;
+        self.running.get_mut(&key).map(ManagedService::snapshot)
+    }
+
+    /// Starts a catalog service in its own process group (`setsid`), captures redacted logs,
+    /// and waits briefly for startup readiness (URL detection, TCP port listen, or early crash).
+    pub fn start_service(
+        &mut self,
+        name: &str,
+        readiness_timeout: Option<Duration>,
+    ) -> Result<StartOutcome, RunnerError> {
+        let spec = self.find_spec(name).cloned().ok_or_else(|| {
+            let names: Vec<&str> = self.catalog.iter().map(|s| s.name.as_str()).collect();
+            RunnerError::new(
+                StopKind::ConfigError,
+                format!(
+                    "unknown service '{name}' (detected: {})",
+                    if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+            )
+        })?;
+
+        if let Some(existing) = self.running.get_mut(&spec.name) {
+            existing.refresh_state();
+            if existing.state == ServiceState::Running {
+                let status = existing.snapshot();
+                let logs = tail_log_file(&status.log_path, 20);
+                return Ok(StartOutcome {
+                    status,
+                    recent_logs: logs,
+                    ready_probe: "already running".to_string(),
+                });
+            }
+        }
+
+        fs::create_dir_all(&self.logs_dir).map_err(|e| {
+            RunnerError::new(
+                StopKind::IoError,
+                format!("create services log dir {}: {e}", self.logs_dir.display()),
+            )
+        })?;
+        let _ = fs::set_permissions(&self.logs_dir, fs::Permissions::from_mode(0o700));
+
+        let safe_slug: String = spec
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let log_path = self.logs_dir.join(format!("{safe_slug}.log"));
+        let log_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&log_path)
+            .map_err(|e| {
+                RunnerError::new(
+                    StopKind::IoError,
+                    format!("open service log {}: {e}", log_path.display()),
+                )
+            })?;
+
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .current_dir(&spec.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // Isolate the service into its own process group so stop_service kills the entire child tree.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            RunnerError::new(
+                StopKind::IoError,
+                format!("failed to start '{}' ({}): {e}", spec.name, spec.program),
+            )
+        })?;
+
+        let pid = child.id();
+        let pgid = pid as i32;
+        let log_writer = Arc::new(Mutex::new((log_file, 0u64)));
+        let detected_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        if let Some(stdout) = child.stdout.take() {
+            spawn_log_pump(
+                stdout,
+                Arc::clone(&log_writer),
+                Arc::clone(&detected_urls),
+                "",
+            );
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_log_pump(
+                stderr,
+                Arc::clone(&log_writer),
+                Arc::clone(&detected_urls),
+                "[err] ",
+            );
+        }
+
+        let managed = ManagedService {
+            spec: spec.clone(),
+            child,
+            pid,
+            pgid,
+            log_path: log_path.clone(),
+            started_at: Instant::now(),
+            state: ServiceState::Running,
+            detected_urls: Arc::clone(&detected_urls),
+        };
+        self.running.insert(spec.name.clone(), managed);
+
+        let wait_limit = readiness_timeout.unwrap_or(Duration::from_millis(DEFAULT_READINESS_MS));
+        let deadline = Instant::now() + wait_limit;
+        let mut ready_probe = "booting in background".to_string();
+
+        while Instant::now() < deadline {
+            if let Some(svc) = self.running.get_mut(&spec.name) {
+                svc.refresh_state();
+                match svc.state {
+                    ServiceState::Exited(code) => {
+                        ready_probe = format!("exited early (code {code:?})");
+                        break;
+                    }
+                    ServiceState::Stopped => {
+                        ready_probe = "stopped".to_string();
+                        break;
+                    }
+                    ServiceState::Running => {
+                        let urls = svc
+                            .detected_urls
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        if !urls.is_empty() {
+                            ready_probe = format!("live at {}", urls[0]);
+                            break;
+                        }
+                        if let Some(port) = spec.expected_port
+                            && tcp_port_open(port)
+                        {
+                            let url = format!("http://127.0.0.1:{port}");
+                            if let Ok(mut g) = svc.detected_urls.lock()
+                                && !g.iter().any(|u| u == &url)
+                            {
+                                g.push(url.clone());
+                            }
+                            ready_probe = format!("port {port} listening ({url})");
+                            break;
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let status = self
+            .running
+            .get_mut(&spec.name)
+            .expect("inserted service")
+            .snapshot();
+        let recent_logs = tail_log_file(&log_path, 25);
+        Ok(StartOutcome {
+            status,
+            recent_logs,
+            ready_probe,
+        })
+    }
+
+    /// Stops one service by name, returning true if it was running and stopped.
+    pub fn stop_service(&mut self, name: &str) -> Result<bool, RunnerError> {
+        let key = self
+            .running
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name.trim()))
+            .cloned();
+        let Some(k) = key else {
+            return Ok(false);
+        };
+        if let Some(svc) = self.running.get_mut(&k) {
+            let was_running = {
+                svc.refresh_state();
+                svc.state == ServiceState::Running
+            };
+            svc.terminate();
+            Ok(was_running)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Stops all currently running background services cleanly (process-group SIGTERM -> SIGKILL).
+    pub fn stop_all(&mut self) -> Vec<String> {
+        let mut stopped = Vec::new();
+        for (name, svc) in &mut self.running {
+            svc.refresh_state();
+            if svc.state == ServiceState::Running {
+                svc.terminate();
+                stopped.push(name.clone());
+            }
+        }
+        stopped
+    }
+
+    pub fn tail_logs(
+        &self,
+        name: &str,
+        max_lines: usize,
+    ) -> Result<(PathBuf, Vec<String>), RunnerError> {
+        let log_path = self
+            .running
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
+            .map(|(_, s)| s.log_path.clone())
+            .ok_or_else(|| {
+                RunnerError::new(
+                    StopKind::ConfigError,
+                    format!("no logs yet for '{name}' (start it first with `/dev start {name}`)"),
+                )
+            })?;
+        Ok((log_path.clone(), tail_log_file(&log_path, max_lines)))
+    }
+
+    /// Opens a separate Linux terminal window running read-only `tail --pid=<pid> -n 80 -f <log>`.
+    /// Returns a human-readable confirmation or fallback command when no GUI terminal is available.
+    pub fn popout_logs(&mut self, name: &str) -> Result<String, RunnerError> {
+        let key = self
+            .running
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name.trim()))
+            .cloned()
+            .ok_or_else(|| {
+                RunnerError::new(
+                    StopKind::ConfigError,
+                    format!("service '{name}' has not been started in this session"),
+                )
+            })?;
+        let (log_path, pid_opt) = {
+            let svc = self.running.get_mut(&key).unwrap();
+            svc.refresh_state();
+            (
+                svc.log_path.clone(),
+                if svc.state == ServiceState::Running {
+                    Some(svc.pid)
+                } else {
+                    None
+                },
+            )
+        };
+
+        let log_str = log_path.display().to_string();
+        let has_display =
+            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+        if !has_display {
+            return Ok(format!(
+                "No GUI display detected — run in another terminal: tail -n 80 -f {log_str}"
+            ));
+        }
+
+        let mut tail_args: Vec<String> =
+            vec!["tail".to_string(), "-n".to_string(), "80".to_string()];
+        if let Some(pid) = pid_opt {
+            tail_args.push(format!("--pid={pid}"));
+        }
+        tail_args.push("-f".to_string());
+        tail_args.push(log_str.clone());
+
+        let candidates: &[(&str, &[&str])] = &[
+            ("ptyxis", &["--"]),
+            ("gnome-terminal", &["--"]),
+            ("konsole", &["-e"]),
+            ("xfce4-terminal", &["--"]),
+            ("alacritty", &["-e"]),
+            ("kitty", &["--"]),
+            ("xterm", &["-e"]),
+        ];
+
+        for (term, prefix) in candidates {
+            if !bin_exists_on_path(term) {
+                continue;
+            }
+            let mut cmd = Command::new(term);
+            cmd.args(*prefix)
+                .args(&tail_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if cmd.spawn().is_ok() {
+                return Ok(format!(
+                    "Opened live log viewer in `{term}` (auto-closes when `{key}` stops; log: {log_str})"
+                ));
+            }
+        }
+
+        Ok(format!(
+            "No supported terminal emulator found — run manually: tail -n 80 -f {log_str}"
+        ))
+    }
+
+    /// Formats a compact service inventory + live status section for Lead chat prompts.
+    pub fn prompt_section(&mut self) -> String {
+        let mut lines = Vec::new();
+        if self.catalog.is_empty() {
+            lines.push("Background Dev Services: none auto-detected in this repo.".to_string());
+        } else {
+            let list = self
+                .catalog
+                .iter()
+                .map(|s| format!("{} (`{}` in {})", s.name, s.command_display(), s.rel_cwd))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "Detected Background Dev Services (managed by QTR): {list}"
+            ));
+        }
+
+        let statuses = self.statuses();
+        if !statuses.is_empty() {
+            lines.push("Active/Recent Managed Services:".to_string());
+            for s in statuses {
+                let st = match s.state {
+                    ServiceState::Running => {
+                        format!("RUNNING (pid={:?}, {}s)", s.pid, s.uptime_secs)
+                    }
+                    ServiceState::Exited(c) => format!("CRASHED/EXITED (code={c:?})"),
+                    ServiceState::Stopped => "STOPPED".to_string(),
+                };
+                let urls = if s.detected_urls.is_empty() {
+                    String::new()
+                } else {
+                    format!(" urls=[{}]", s.detected_urls.join(", "))
+                };
+                lines.push(format!("- {}: {st}{urls}", s.name));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+impl Drop for ServiceManager {
+    fn drop(&mut self) {
+        let _ = self.stop_all();
+    }
+}
+
+/// Auto-detects safe runnable dev services from `package.json` (root + `apps/*`), `Cargo.toml`, etc.
+pub fn discover_services(worktree: &Path) -> Vec<ServiceSpec> {
+    let mut specs: Vec<ServiceSpec> = Vec::new();
+
+    // 1. Root package.json
+    collect_npm_service(worktree, ".", None, &mut specs);
+
+    // 2. Monorepo sub-apps under `apps/*` (sorted for deterministic ordering)
+    let apps_dir = worktree.join("apps");
+    if let Ok(rd) = fs::read_dir(&apps_dir) {
+        let mut subdirs: Vec<PathBuf> = rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for dir in subdirs {
+            let Some(folder) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if folder.starts_with('.') || folder == "node_modules" {
+                continue;
+            }
+            let rel = format!("apps/{folder}");
+            collect_npm_service(&dir, &rel, Some(folder), &mut specs);
+
+            // Flutter app detection (`apps/mobile/pubspec.yaml` -> Chrome dev preview)
+            if dir.join("pubspec.yaml").exists() && !specs.iter().any(|s| s.name == folder) {
+                specs.push(ServiceSpec {
+                    name: format!("{folder}-web"),
+                    program: "flutter".to_string(),
+                    args: vec!["run".to_string(), "-d".to_string(), "chrome".to_string()],
+                    cwd: dir,
+                    rel_cwd: rel,
+                    expected_port: None,
+                });
+            }
+        }
+    }
+
+    // 3. Standalone Rust binary repo (only if no npm services were detected)
+    if specs.is_empty() && worktree.join("Cargo.toml").exists() {
+        specs.push(ServiceSpec {
+            name: "cargo-run".to_string(),
+            program: "cargo".to_string(),
+            args: vec!["run".to_string()],
+            cwd: worktree.to_path_buf(),
+            rel_cwd: ".".to_string(),
+            expected_port: None,
+        });
+    }
+
+    specs
+}
+
+fn collect_npm_service(
+    dir: &Path,
+    rel_cwd: &str,
+    preferred_name: Option<&str>,
+    out: &mut Vec<ServiceSpec>,
+) {
+    let pkg_path = dir.join("package.json");
+    let Ok(raw) = fs::read_to_string(&pkg_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(scripts) = val.get("scripts").and_then(Value::as_object) else {
+        return;
+    };
+
+    let chosen_script = ["dev", "start:dev", "serve", "start"]
+        .into_iter()
+        .find(|s| scripts.get(*s).and_then(Value::as_str).is_some());
+    let Some(script_name) = chosen_script else {
+        return;
+    };
+
+    let service_name = preferred_name
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "dev".to_string());
+    if out.iter().any(|s| s.name == service_name) {
+        return;
+    }
+
+    let script_cmd = scripts
+        .get(script_name)
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let expected_port = infer_expected_port(&service_name, script_cmd);
+
+    out.push(ServiceSpec {
+        name: service_name.clone(),
+        program: "npm".to_string(),
+        args: vec!["run".to_string(), script_name.to_string()],
+        cwd: dir.to_path_buf(),
+        rel_cwd: rel_cwd.to_string(),
+        expected_port,
+    });
+}
+
+fn infer_expected_port(name: &str, script_cmd: &str) -> Option<u16> {
+    // Check explicit `--port NNNN` or `-p NNNN` in script definition
+    let tokens: Vec<&str> = script_cmd.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if matches!(pair[0], "--port" | "-p")
+            && let Ok(port) = pair[1].parse::<u16>()
+            && port >= 1024
+        {
+            return Some(port);
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("frontend") || lower.contains("web") {
+        Some(3000)
+    } else if lower.contains("backend") || lower.contains("api") {
+        Some(3001)
+    } else {
+        None
+    }
+}
+
+fn spawn_log_pump<R: std::io::Read + Send + 'static>(
+    reader: R,
+    log_writer: Arc<Mutex<(File, u64)>>,
+    detected_urls: Arc<Mutex<Vec<String>>>,
+    prefix: &'static str,
+) {
+    thread::spawn(move || {
+        let mut buf = BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match buf.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let clean = redact_secrets(&line);
+                    for url in extract_local_urls(&clean) {
+                        if let Ok(mut g) = detected_urls.lock()
+                            && !g.iter().any(|u| u == &url)
+                            && g.len() < 6
+                        {
+                            g.push(url);
+                        }
+                    }
+                    if let Ok(mut guard) = log_writer.lock() {
+                        let (ref mut file, ref mut bytes) = *guard;
+                        if *bytes < MAX_LOG_BYTES {
+                            let formatted = format!("{prefix}{clean}");
+                            if file.write_all(formatted.as_bytes()).is_ok() {
+                                *bytes += formatted.len() as u64;
+                                let _ = file.flush();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn extract_local_urls(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for raw in line.split_whitespace() {
+        // Strip ANSI escape codes & surrounding punctuation
+        let stripped = strip_ansi_simple(raw);
+        let tok = stripped.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '"' | '\''
+            )
+        });
+        let lower = tok.to_ascii_lowercase();
+        if (lower.starts_with("http://localhost:")
+            || lower.starts_with("http://127.0.0.1:")
+            || lower.starts_with("http://0.0.0.0:")
+            || lower.starts_with("https://localhost:"))
+            && !found.iter().any(|u| u == tok)
+        {
+            found.push(tok.to_string());
+        }
+    }
+    found
+}
+
+fn strip_ansi_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn tcp_port_open(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+pub fn tail_log_file(path: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let all: Vec<&str> = raw.lines().collect();
+    let start = all.len().saturating_sub(max_lines);
+    all[start..]
+        .iter()
+        .map(|l| sanitize_and_truncate(l, 240))
+        .collect()
+}
+
+fn bin_exists_on_path(bin: &str) -> bool {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn discovers_root_and_monorepo_services() {
+        let dir = std::env::temp_dir().join(format!(
+            "qtr-svc-disc-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("apps/frontend")).unwrap();
+        fs::create_dir_all(dir.join("apps/backend")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"scripts":{"dev":"turbo run dev"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("apps/frontend/package.json"),
+            r#"{"scripts":{"dev":"vite --port 5173"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("apps/backend/package.json"),
+            r#"{"scripts":{"start:dev":"nest start --watch"}}"#,
+        )
+        .unwrap();
+
+        let svcs = discover_services(&dir);
+        let names: Vec<&str> = svcs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["dev", "backend", "frontend"]);
+        assert_eq!(svcs[2].expected_port, Some(5173));
+        assert_eq!(svcs[1].args, vec!["run", "start:dev"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_manager_starts_detects_url_redacts_logs_and_stops_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "qtr-svc-run-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = root.join("repo");
+        let state = root.join("state");
+        fs::create_dir_all(&repo).unwrap();
+
+        let mut mgr = ServiceManager::new(&repo, &state);
+        // Inject a synthetic fast background server script (echoes URL + secret, sleeps until SIGTERM).
+        let script = root.join("fake-srv.sh");
+        fs::write(
+            &script,
+            "#!/usr/bin/env bash\necho 'Server listening at http://127.0.0.1:43210'\necho 'api_key=sk-1234567890abcdef1234567890'\nsleep 30\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        mgr.catalog.push(ServiceSpec {
+            name: "web".to_string(),
+            program: script.display().to_string(),
+            args: vec![],
+            cwd: repo.clone(),
+            rel_cwd: ".".to_string(),
+            expected_port: None,
+        });
+
+        let started = mgr
+            .start_service("web", Some(Duration::from_secs(3)))
+            .unwrap();
+        assert_eq!(started.status.state, ServiceState::Running);
+        assert!(
+            started
+                .status
+                .detected_urls
+                .contains(&"http://127.0.0.1:43210".to_string()),
+            "expected detected URL: {:?}",
+            started.status.detected_urls
+        );
+        let log_raw = fs::read_to_string(&started.status.log_path).unwrap();
+        assert!(!log_raw.contains("sk-1234567890"));
+        assert!(log_raw.contains("REDACTED"));
+
+        let stopped = mgr.stop_all();
+        assert_eq!(stopped, vec!["web"]);
+        assert_eq!(mgr.active_count(), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -1,0 +1,65 @@
+# Example owner-approved configuration for qtr (qtlabx-relay).
+# Replace paths with a disposable local Git repository/worktree on Fedora.
+# Default execution mode is DRY RUN unless --execute is passed.
+
+worktree_path = "/tmp/qtr-demo-repo"
+expected_branch = "main"
+state_dir = "/tmp/qtr-demo-state"
+allow_local_commit = false
+
+[budgets]
+max_milestones_per_run = 1
+max_codex_plans = 1
+max_codex_reviews_per_milestone = 1
+max_agy_corrections = 1
+max_model_calls = 4
+wall_clock_timeout_secs = 300
+command_timeout_secs = 60
+# Optional hard cap on cumulative tokens reported by CLI output:
+# max_reported_tokens = 50000
+
+[codex]
+bin = "codex"
+model = "gpt-6.1-terra"
+reasoning_effort = "low"
+service_tier = "standard"
+complex_review_model = "gpt-6.2-sol"
+sandbox = "read-only"
+# codex-cli 0.179.0 marks -c/--config deprecated in --help; keep false unless needed.
+pass_config_overrides = false
+ephemeral = true
+
+[agy]
+bin = "agy"
+model = "gemini-helium"
+effort = "medium"
+high_effort = "high"
+mode = "accept-edits"
+sandbox = true
+disable_slash_commands = true
+no_server = false
+add_worktree_dir = false
+
+[[milestones]]
+id = "M01-synthetic-greeting"
+title = "Add synthetic greeting helper"
+goal = "Create a harmless synthetic greeting text file and verify its content."
+instructions = "Create notes/greeting.txt containing the exact line 'hello from synthetic milestone'. Do not modify any other file."
+allowed_paths = ["notes/"]
+
+[[milestones.checks]]
+name = "verify-greeting-file"
+program = "grep"
+args = ["-Fxq", "hello from synthetic milestone", "notes/greeting.txt"]
+
+[[milestones]]
+id = "M02-synthetic-followup"
+title = "Optional approved follow-up milestone"
+goal = "Record follow-up synthetic marker in notes/followup.txt."
+instructions = "Create notes/followup.txt containing 'followup ok'. Do not modify any other file."
+allowed_paths = ["notes/followup.txt"]
+
+[[milestones.checks]]
+name = "verify-followup-file"
+program = "test"
+args = ["-f", "notes/followup.txt"]
