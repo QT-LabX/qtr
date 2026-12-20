@@ -87,6 +87,18 @@ impl Default for RepoMemory {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub total_turns: usize,
+    pub chat_turns: usize,
+    pub discussion_turns: usize,
+    pub verify_turns: usize,
+    pub total_chars: usize,
+    pub approx_tokens: usize,
+    pub unique_speakers: usize,
+    pub digest_count: usize,
+}
+
 impl RepoMemory {
     pub fn file_path(state_dir: &Path) -> PathBuf {
         state_dir.join(MEMORY_FILE_NAME)
@@ -168,6 +180,31 @@ impl RepoMemory {
 
     pub fn digest_count(&self) -> usize {
         self.rolling_digest.len()
+    }
+
+    pub fn turns(&self) -> &[MemoryTurn] {
+        &self.turns
+    }
+
+    pub fn stats_snapshot(&self) -> MemoryStats {
+        let mut stats = MemoryStats {
+            total_turns: self.turns.len(),
+            digest_count: self.rolling_digest.len(),
+            ..MemoryStats::default()
+        };
+        let mut speakers = HashSet::new();
+        for t in &self.turns {
+            match t.kind {
+                MemoryKind::Chat => stats.chat_turns += 1,
+                MemoryKind::Discussion => stats.discussion_turns += 1,
+                MemoryKind::Verify => stats.verify_turns += 1,
+            }
+            stats.total_chars += t.text.chars().count();
+            speakers.insert(t.speaker.as_str());
+        }
+        stats.approx_tokens = stats.total_chars.div_ceil(4);
+        stats.unique_speakers = speakers.len();
+        stats
     }
 
     pub fn approx_prompt_tokens() -> usize {

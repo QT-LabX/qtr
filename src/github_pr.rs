@@ -97,11 +97,12 @@ pub fn build_pr_draft(
     }
 }
 
-/// CLI handler for `qtr pr [--execute]`.
+/// CLI handler for `qtr pr [comment] [--execute]`.
 pub fn run_pr_command(
     worktree: &Path,
     state_dir: &Path,
     branch: &str,
+    sub_args: &[String],
     execute: bool,
     ui: Ui,
 ) -> Result<(), RunnerError> {
@@ -109,6 +110,12 @@ pub fn run_pr_command(
     let latest_cp = find_latest_checkpoint(state_dir).and_then(|p| Checkpoint::load(&p).ok());
     let audit_outcome = audit::verify_chain(state_dir);
     let draft = build_pr_draft(branch, &ledger, latest_cp.as_ref(), &audit_outcome);
+
+    if sub_args.first().map(String::as_str) == Some("comment") {
+        // CI-ready Markdown comment output (safe to pipe into `gh pr comment --body-file -`).
+        println!("### {}\n\n{}", draft.title, draft.body);
+        return Ok(());
+    }
 
     if !execute {
         let mut lines = vec![

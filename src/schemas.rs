@@ -69,6 +69,8 @@ pub struct SubagentBrief {
     pub skill: Option<String>,
     #[serde(default)]
     pub skill_note: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,7 +515,7 @@ const CODEX_CHAT_SCHEMA: &str = r#"{
   "properties": {
     "action": { "type": "string", "enum": ["reply", "discuss_with_agy", "build_plan", "start_service", "stop_service"] },
     "reply": { "type": "string" },
-    "rounds": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 },
+    "rounds": { "type": ["integer", "null"], "minimum": 1, "maximum": 12 },
     "subagents": {
       "type": "array",
       "items": {
@@ -525,7 +527,11 @@ const CODEX_CHAT_SCHEMA: &str = r#"{
           "role": { "type": "string" },
           "task": { "type": "string" },
           "skill": { "type": ["string", "null"] },
-          "skill_note": { "type": ["string", "null"] }
+          "skill_note": { "type": ["string", "null"] },
+          "depends_on": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
         }
       }
     },

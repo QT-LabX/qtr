@@ -194,6 +194,50 @@ pub fn diff_line_count(worktree: &Path) -> Option<usize> {
     Some(total)
 }
 
+/// Records the index entries and the raw contents of changed files.
+pub fn candidate_identity(worktree: &Path, head: &str) -> Result<String, RunnerError> {
+    let report = collect_changes(worktree, head, 0)?;
+    let index = run_git_bytes(worktree, &["ls-files", "--stage", "-z"])?;
+    let mut records = vec![crate::audit::sha256_hex(&index)];
+    for path in report.changed_paths {
+        let source = worktree.join(&path);
+        let content = match std::fs::symlink_metadata(&source) {
+            Ok(meta) if meta.is_file() => std::fs::read(&source).map(|bytes| {
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode()
+                };
+                #[cfg(not(unix))]
+                let mode = 0;
+                format!("file:{mode}:{}", crate::audit::sha256_hex(&bytes))
+            }),
+            Ok(meta) if meta.is_symlink() => std::fs::read_link(&source).map(|target| {
+                format!(
+                    "link:{}",
+                    crate::audit::sha256_hex(target.as_os_str().as_encoded_bytes())
+                )
+            }),
+            Ok(_) => {
+                return Err(RunnerError::new(
+                    StopKind::OutOfScopeChange,
+                    format!("unsupported changed file type: {path}"),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("missing".into()),
+            Err(error) => Err(error),
+        }
+        .map_err(|error| {
+            RunnerError::new(
+                StopKind::IoError,
+                format!("read candidate path {path}: {error}"),
+            )
+        })?;
+        records.push(format!("{}:{path}:{content}", path.len()));
+    }
+    Ok(crate::audit::sha256_hex(records.join("\n").as_bytes()))
+}
+
 pub fn collect_changes(
     worktree: &Path,
     starting_head: &str,

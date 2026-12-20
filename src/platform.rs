@@ -263,10 +263,9 @@ pub fn terminate_child_tree(child: &mut std::process::Child, graceful_ms: u64) {
             }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(graceful_ms);
+        // Keep the group leader unreaped until the entire grace period has passed.
+        // Descendants can remain alive even after the direct child exits.
         while std::time::Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         if pid > 0 {
@@ -300,6 +299,41 @@ pub fn terminate_child_tree(child: &mut std::process::Child, graceful_ms: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn termination_kills_descendant_after_parent_exits() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qtr-tree-{}-{}",
+            std::process::id(),
+            crate::state::make_run_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script =
+            "trap 'exit 0' TERM; (trap '' TERM; sleep 1; touch escaped) & echo ready; wait";
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&dir)
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        assert_eq!(line.trim(), "ready");
+        super::terminate_child_tree(&mut child, 100);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!dir.join("escaped").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     use super::*;
 
     #[test]

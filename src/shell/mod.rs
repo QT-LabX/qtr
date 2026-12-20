@@ -4,7 +4,8 @@ mod models;
 
 use help::{print_command_guide, print_help};
 use memory_ui::{
-    handle_memory_command, handle_memory_reset, load_input_history, save_input_history,
+    handle_export_command, handle_memory_command, handle_memory_reset, handle_stats_command,
+    load_input_history, save_input_history,
 };
 use models::{
     apply_dev_model, apply_lead_model, build_hint_context, dev_model_choices, lead_model_choices,
@@ -498,6 +499,8 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
             if input_history.len() > 100 {
                 input_history.remove(0);
             }
+            // Persist immediately so abrupt exit / Ctrl+C / crash never loses Up/Down history.
+            save_input_history(&state_dir, &input_history);
         }
         // Reset Ctrl+C flag before each new interactive command so the shell stays usable.
         clear_interrupted();
@@ -553,6 +556,19 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                 }
                 "memory" | "mem" => {
                     handle_memory_command(&mut repo_memory, &state_dir, arg_rest, ui);
+                }
+                "stats" | "usage" => {
+                    handle_stats_command(&repo_memory, &state_dir, input_history.len(), ui);
+                }
+                "export" => {
+                    handle_export_command(
+                        &worktree,
+                        &state_dir,
+                        &repo_memory,
+                        input_history.len(),
+                        arg_rest,
+                        ui,
+                    );
                 }
                 "dev" | "serve" | "servers" => {
                     handle_dev_command(
@@ -1568,6 +1584,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                                     ),
                                     skill: None,
                                     skill_note: None,
+                                    depends_on: Vec::new(),
                                 },
                                 SubagentBrief {
                                     name: "skills-guide".to_string(),
@@ -1575,6 +1592,7 @@ pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
                                     task: "List the AGY skills/tools relevant to you and briefly explain how they work in normal plain text.".to_string(),
                                     skill: None,
                                     skill_note: None,
+                                    depends_on: Vec::new(),
                                 },
                             ],
                         };
@@ -2284,6 +2302,7 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 ),
                 skill: sk.clone(),
                 skill_note: None,
+                depends_on: Vec::new(),
             },
             SubagentBrief {
                 name: "input-secrets".to_string(),
@@ -2293,6 +2312,7 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 ),
                 skill: sk.clone(),
                 skill_note: None,
+                depends_on: Vec::new(),
             },
             SubagentBrief {
                 name: "negative-qa".to_string(),
@@ -2302,6 +2322,7 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 ),
                 skill: sk,
                 skill_note: None,
+                depends_on: Vec::new(),
             },
         ],
         "release-readiness" => vec![
@@ -2311,6 +2332,7 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 task: format!("Audit artifacts, migrations, entrypoints, and gates for: {topic}"),
                 skill: sk.clone(),
                 skill_note: None,
+                depends_on: Vec::new(),
             },
             SubagentBrief {
                 name: "ops-qa".to_string(),
@@ -2318,6 +2340,7 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 task: format!("Audit probes, rollback/DR, monitoring, and blockers for: {topic}"),
                 skill: sk,
                 skill_note: None,
+                depends_on: Vec::new(),
             },
         ],
         _ => vec![
@@ -2327,6 +2350,7 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 task: format!("Analyze core design, edge cases, and concrete actions for: {topic}"),
                 skill: sk.clone(),
                 skill_note: None,
+                depends_on: Vec::new(),
             },
             SubagentBrief {
                 name: "specialist-qa".to_string(),
@@ -2336,6 +2360,7 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 ),
                 skill: sk,
                 skill_note: None,
+                depends_on: Vec::new(),
             },
         ],
     }
@@ -4027,7 +4052,7 @@ fn start_service_with_confirmation(
     state_dir: &Path,
     name: &str,
     explicit_yes: bool,
-    lead_delegated: bool,
+    _lead_delegated: bool,
     ui: Ui,
 ) {
     let Some(spec) = mgr.find_spec(name).cloned() else {
@@ -4067,57 +4092,43 @@ fn start_service_with_confirmation(
         return;
     }
 
-    if lead_delegated {
-        ui.step_rust(
-            "LEAD-APPROVED",
-            &format!(
-                "auto-starting '{}' (`{}` in `{}` · full access active; /readonly on to lock)",
-                spec.name,
-                spec.command_display(),
-                spec.rel_cwd
+    ui.notice_card(
+        &format!("CONFIRM /dev START · {}", spec.name),
+        &[
+            format!("Command:   {} (in `{}`)", spec.command_display(), spec.rel_cwd),
+            "Isolation: Dedicated process group / tree — non-blocking, auto-stopped on `/quit`."
+                .to_string(),
+            format!(
+                "Logs:      streamed & secret-redacted to `<state_dir>/services/{}.log` (use `/dev logs {}` or `/dev popout {}`).",
+                spec.name, spec.name, spec.name
             ),
-            true,
-        );
+        ],
+        Tone::Warn,
+    );
+
+    let confirmed = if explicit_yes {
+        true
+    } else if io::stdin().is_terminal() {
+        ask_owner_yes_no(&format!(
+            "Start background service '{}'? [y/N]: ",
+            spec.name
+        ))
     } else {
-        ui.notice_card(
-            &format!("CONFIRM /dev START · {}", spec.name),
-            &[
-                format!("Command:   {} (in `{}`)", spec.command_display(), spec.rel_cwd),
-                "Isolation: Dedicated process group / tree — non-blocking, auto-stopped on `/quit`."
-                    .to_string(),
-                format!(
-                    "Logs:      streamed & secret-redacted to `<state_dir>/services/{}.log` (use `/dev logs {}` or `/dev popout {}`).",
-                    spec.name, spec.name, spec.name
-                ),
-            ],
-            Tone::Warn,
-        );
-
-        let confirmed = if explicit_yes {
-            true
-        } else if io::stdin().is_terminal() {
-            ask_owner_yes_no(&format!(
-                "Start background service '{}'? [y/N]: ",
+        ui.step_rust(
+            "DEV",
+            &format!(
+                "confirmation required — run `/dev start {} yes` (or confirm interactively in terminal)",
                 spec.name
-            ))
-        } else {
-            ui.step_rust(
-                "DEV",
-                &format!(
-                    "confirmation required — run `/dev start {} yes` (or confirm interactively in terminal)",
-                    spec.name
-                ),
-                false,
-            );
-            return;
-        };
+            ),
+            false,
+        );
+        return;
+    };
 
-        if !confirmed {
-            ui.step_rust("DEV", &format!("cancelled starting '{}'", spec.name), true);
-            return;
-        }
+    if !confirmed {
+        ui.step_rust("DEV", &format!("cancelled starting '{}'", spec.name), true);
+        return;
     }
-
     ui.step_rust(
         "DEV",
         &format!(

@@ -148,9 +148,11 @@ fn run_command_inner(
     if let Some(payload) = stdin_payload
         && let Some(mut stdin) = child.stdin.take()
     {
-        let _ = stdin.write_all(payload.as_bytes());
-        let _ = stdin.flush();
-        // drop closes stdin so child sees EOF
+        let payload = payload.as_bytes().to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        });
     }
 
     let stdout_pipe = child.stdout.take();
@@ -187,6 +189,18 @@ fn run_command_inner(
         cancel,
     )?;
 
+    while !stdout_handle.is_finished() || !stderr_handle.is_finished() {
+        if start.elapsed() >= timeout
+            || is_interrupted()
+            || cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+        {
+            return Err(RunnerError::new(
+                StopKind::Timeout,
+                format!("'{program}' output did not close before timeout"),
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
 
@@ -259,17 +273,16 @@ fn wait_with_timeout(
                 return Ok(status);
             }
             Ok(None) => {
-                // Activity-based idle timeout: only terminate if the process stops producing
-                // any output for `timeout`, never while it is actively working.
+                // The command deadline applies even when the child keeps producing output.
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 let idle_ms = elapsed_ms.saturating_sub(last_activity_ms.load(Ordering::Relaxed));
-                if idle_ms >= timeout.as_millis() as u64 {
+                if start.elapsed() >= timeout || idle_ms >= timeout.as_millis() as u64 {
                     clear_spinner_line(live.is_some() && is_tty);
                     terminate_process_group(child);
                     return Err(RunnerError::new(
                         StopKind::Timeout,
                         format!(
-                            "'{program}' was unresponsive (no output for {}s); child process group terminated",
+                            "'{program}' exceeded timeout of {}s; child process group terminated",
                             timeout.as_secs()
                         ),
                     ));
@@ -595,6 +608,32 @@ fn merge_usage_object(usage: &Value, tokens: &mut ExtractedTokens) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn timeout_applies_to_active_output_and_blocked_stdin() {
+        use super::*;
+        let args = vec![
+            "-c".to_string(),
+            "while :; do printf x; sleep 0.02; done".to_string(),
+        ];
+        let start = Instant::now();
+        let result = run_command_bounded(
+            "sh",
+            &args,
+            Path::new("."),
+            Some(&"x".repeat(2_000_000)),
+            Duration::from_millis(200),
+        );
+        assert!(matches!(
+            result,
+            Err(RunnerError {
+                kind: StopKind::Timeout,
+                ..
+            })
+        ));
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
     use super::*;
 
     #[test]

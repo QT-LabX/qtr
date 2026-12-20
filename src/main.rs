@@ -1,3 +1,4 @@
+mod agents;
 mod audit;
 mod chat;
 mod cli;
@@ -13,6 +14,7 @@ mod github_pr;
 mod images;
 mod limits;
 mod memory;
+mod pkg;
 mod plan;
 mod platform;
 mod policy;
@@ -119,7 +121,25 @@ fn main() -> ExitCode {
                     return ExitCode::from(e.kind.exit_code() as u8);
                 }
             };
-            github_pr::run_pr_command(&worktree, &state_dir, &branch, args.execute, ui)
+            github_pr::run_pr_command(
+                &worktree,
+                &state_dir,
+                &branch,
+                &args.sub_args,
+                args.execute,
+                ui,
+            )
+        }
+        Command::Pkg => {
+            let (worktree, _branch, state_dir, _is_git) =
+                match plan::resolve_workspace_or_git(&args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Stopped: {e}");
+                        return ExitCode::from(e.kind.exit_code() as u8);
+                    }
+                };
+            pkg::run_pkg_command(&worktree, &state_dir, &args.sub_args, args.execute, ui)
         }
         Command::Run => run_command(&args, ui),
     };

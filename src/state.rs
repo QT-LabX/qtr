@@ -102,6 +102,10 @@ pub struct Checkpoint {
     pub worktree_path: String,
     pub branch: String,
     pub starting_head: String,
+    #[serde(default)]
+    pub policy_identity: Option<String>,
+    #[serde(default)]
+    pub candidate_identity: Option<String>,
     pub milestone_id: Option<String>,
     #[serde(default)]
     pub completed_milestones: Vec<String>,
@@ -139,6 +143,8 @@ impl Checkpoint {
             worktree_path: worktree.display().to_string(),
             branch,
             starting_head,
+            policy_identity: None,
+            candidate_identity: None,
             milestone_id: None,
             completed_milestones: Vec::new(),
             local_commits: Vec::new(),

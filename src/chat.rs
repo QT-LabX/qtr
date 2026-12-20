@@ -56,6 +56,7 @@ pub struct SubagentOutcome {
     pub conversation_id: Option<String>,
 }
 
+#[derive(Clone)]
 struct SubagentTask {
     index: usize,
     name: String,
@@ -87,6 +88,7 @@ struct LiveSlot {
     status: SlotStatus,
     ok: bool,
     timed_out: bool,
+    retried: bool,
     started_at: Option<Instant>,
     elapsed_secs: f64,
     reply: String,
@@ -127,6 +129,9 @@ pub fn run_lead_chat_turn(
     let lead_name = lead.backend.display_name();
 
     let catalog = format_skill_catalog_for_lead(enabled_skills, pinned_skill, skill_mode);
+    let (custom_agents, _agent_warn) = crate::agents::load_agent_profiles(worktree);
+    let custom_agents_section = crate::agents::format_agent_profiles_for_lead(&custom_agents);
+    let catalog_with_agents = format!("{catalog}{custom_agents_section}");
     let prompt = format!(
         "{}{}",
         build_chat_prompt(
@@ -135,7 +140,7 @@ pub fn run_lead_chat_turn(
             branch,
             memory,
             user_message,
-            &catalog,
+            &catalog_with_agents,
             verify_snapshot,
             services_section,
             access,
@@ -271,6 +276,53 @@ fn resolve_brief_skill<'a>(
     }
 }
 
+/// Partitions sub-agent briefs into sequential topological waves based on `depends_on` slugs.
+/// Items within the same wave run in parallel; unknown deps are ignored; cycles fall back safely.
+pub(crate) fn partition_into_waves(briefs: &[SubagentBrief]) -> Vec<Vec<usize>> {
+    use std::collections::HashSet;
+    let n = briefs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let known: HashSet<String> = briefs.iter().map(|b| b.name.to_ascii_lowercase()).collect();
+    let mut done = vec![false; n];
+    let mut done_names: HashSet<String> = HashSet::new();
+    let mut waves = Vec::new();
+
+    loop {
+        let mut wave = Vec::new();
+        for (i, b) in briefs.iter().enumerate() {
+            if done[i] {
+                continue;
+            }
+            let ready = b.depends_on.iter().all(|dep| {
+                let d = dep.trim().to_ascii_lowercase();
+                d.is_empty() || !known.contains(&d) || done_names.contains(&d)
+            });
+            if ready {
+                wave.push(i);
+            }
+        }
+        if wave.is_empty() {
+            // Cycle fallback: flush all remaining items into one wave so nothing is ever dropped.
+            let remaining: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
+            if !remaining.is_empty() {
+                waves.push(remaining);
+            }
+            break;
+        }
+        for &i in &wave {
+            done[i] = true;
+            done_names.insert(briefs[i].name.to_ascii_lowercase());
+        }
+        waves.push(wave);
+        if done.iter().all(|&d| d) {
+            break;
+        }
+    }
+    waves
+}
+
 /// Spawns bounded AGY sub-agents (`--sandbox` ALWAYS enforced) using progressive per-sub-agent skill injection.
 #[allow(clippy::too_many_arguments)]
 pub fn run_parallel_agy_discussion(
@@ -296,9 +348,9 @@ pub fn run_parallel_agy_discussion(
         SessionAccess::Auto => "sandboxed auto-enabled sub-agent",
         SessionAccess::Full => "Lead-delegated sandboxed sub-agent",
     };
-    let tasks: Vec<SubagentTask> = briefs
+    let capped_briefs: Vec<&SubagentBrief> = briefs.iter().take(MAX_SUBAGENTS).collect();
+    let all_tasks: Vec<SubagentTask> = capped_briefs
         .iter()
-        .take(MAX_SUBAGENTS)
         .enumerate()
         .map(|(i, b)| {
             let assigned = resolve_brief_skill(b, enabled_skills, pinned_skill, skill_mode);
@@ -330,15 +382,37 @@ Task:\n{}",
         })
         .collect();
 
-    run_parallel_agy_tasks(
-        worktree,
-        agy_cfg,
-        tasks,
-        access,
-        timeout_secs,
-        max_parallel,
-        ui,
-    )
+    let waves = partition_into_waves(&briefs[..capped_briefs.len()]);
+    if waves.len() <= 1 {
+        return run_parallel_agy_tasks(
+            worktree,
+            agy_cfg,
+            all_tasks,
+            access,
+            timeout_secs,
+            max_parallel,
+            ui,
+        );
+    }
+    let mut outcomes = Vec::with_capacity(all_tasks.len());
+    for wave in waves {
+        let wave_tasks: Vec<SubagentTask> = wave
+            .into_iter()
+            .filter_map(|idx| all_tasks.get(idx).cloned())
+            .collect();
+        let mut wave_out = run_parallel_agy_tasks(
+            worktree,
+            agy_cfg,
+            wave_tasks,
+            access,
+            timeout_secs,
+            max_parallel,
+            ui,
+        );
+        outcomes.append(&mut wave_out);
+    }
+    outcomes.sort_by_key(|o| o.index);
+    outcomes
 }
 
 /// Resumes specific AGY sub-agents in parallel for follow-up debate rounds via `--conversation <id>`.
@@ -404,6 +478,19 @@ Lead follow-up:\n{}",
     )
 }
 
+fn should_auto_retry_subagent(env: &ParsedAgyEnvelope) -> bool {
+    if env.ok || !env.denied_actions.is_empty() {
+        return false;
+    }
+    let low = env.reply.to_ascii_lowercase();
+    // Do not blindly retry invalid CLI flags/model errors or explicit auth failures.
+    !(low.contains("invalid model")
+        || low.contains("unknown flag")
+        || low.contains("unauthorized")
+        || low.contains("not logged in")
+        || low.contains("permission denied"))
+}
+
 fn run_parallel_agy_tasks(
     worktree: &Path,
     agy_cfg: &AgyConfig,
@@ -426,6 +513,7 @@ fn run_parallel_agy_tasks(
                     status: SlotStatus::Queued,
                     ok: false,
                     timed_out: false,
+                    retried: false,
                     started_at: None,
                     elapsed_secs: 0.0,
                     reply: String::new(),
@@ -461,7 +549,7 @@ fn run_parallel_agy_tasks(
                     g.status = SlotStatus::Running;
                     g.started_at = Some(Instant::now());
                 }
-                let (elapsed, env) = invoke_agy_subagent(
+                let (mut elapsed, mut env) = invoke_agy_subagent(
                     &worktree,
                     &agy_cfg,
                     &task.prompt,
@@ -469,6 +557,33 @@ fn run_parallel_agy_tasks(
                     task.conversation_id.as_deref(),
                     timeout_secs,
                 );
+                // One bounded automatic retry on transient failure/crash/timeout (never on permission denials).
+                if should_auto_retry_subagent(&env) {
+                    if let Ok(mut g) = slots_ref[slot_idx].lock() {
+                        g.retried = true;
+                    }
+                    let resume_cid = env
+                        .conversation_id
+                        .clone()
+                        .or_else(|| task.conversation_id.clone());
+                    let retry_prompt = if resume_cid.is_some() {
+                        "Your previous attempt stopped unexpectedly. Please continue and complete your assigned task concisely, keeping all prior rules.".to_string()
+                    } else {
+                        task.prompt.clone()
+                    };
+                    let (retry_elapsed, retry_env) = invoke_agy_subagent(
+                        &worktree,
+                        &agy_cfg,
+                        &retry_prompt,
+                        access.agy_subagent_mode(),
+                        resume_cid.as_deref(),
+                        timeout_secs,
+                    );
+                    elapsed += retry_elapsed;
+                    if retry_env.ok || retry_env.denied_actions.is_empty() {
+                        env = retry_env;
+                    }
+                }
                 let timed_out =
                     !env.ok && env.reply.to_ascii_lowercase().contains("exceeded timeout");
                 if let Ok(mut g) = slots_ref[slot_idx].lock() {
@@ -539,42 +654,50 @@ fn run_parallel_agy_tasks(
             let mut rows = Vec::with_capacity(count);
 
             for (i, t) in tasks_arc.iter().enumerate() {
-                let (vis, el, tok) = slots[i]
+                let (vis, el, tok, retried) = slots[i]
                     .lock()
-                    .map(|g| match g.status {
-                        SlotStatus::Queued => {
-                            queue_n += 1;
-                            (SubagentVisualState::Queued, 0.0, None)
-                        }
-                        SlotStatus::Running => {
-                            run_n += 1;
-                            let e = g
-                                .started_at
-                                .map(|s| s.elapsed().as_secs_f64())
-                                .unwrap_or(0.0);
-                            (SubagentVisualState::Running, e, None)
-                        }
-                        SlotStatus::Done => {
-                            done_n += 1;
-                            if g.ok {
-                                (SubagentVisualState::DoneOk, g.elapsed_secs, g.total_tokens)
-                            } else {
-                                fail_n += 1;
-                                let st = if g.timed_out {
-                                    SubagentVisualState::Timeout
-                                } else {
-                                    SubagentVisualState::Failed
-                                };
-                                (st, g.elapsed_secs, None)
+                    .map(|g| {
+                        let (v, e, tk) = match g.status {
+                            SlotStatus::Queued => {
+                                queue_n += 1;
+                                (SubagentVisualState::Queued, 0.0, None)
                             }
-                        }
+                            SlotStatus::Running => {
+                                run_n += 1;
+                                let e = g
+                                    .started_at
+                                    .map(|s| s.elapsed().as_secs_f64())
+                                    .unwrap_or(0.0);
+                                (SubagentVisualState::Running, e, None)
+                            }
+                            SlotStatus::Done => {
+                                done_n += 1;
+                                if g.ok {
+                                    (SubagentVisualState::DoneOk, g.elapsed_secs, g.total_tokens)
+                                } else {
+                                    fail_n += 1;
+                                    let st = if g.timed_out {
+                                        SubagentVisualState::Timeout
+                                    } else {
+                                        SubagentVisualState::Failed
+                                    };
+                                    (st, g.elapsed_secs, None)
+                                }
+                            }
+                        };
+                        (v, e, tk, g.retried)
                     })
-                    .unwrap_or((SubagentVisualState::Failed, 0.0, None));
+                    .unwrap_or((SubagentVisualState::Failed, 0.0, None, false));
+                let display_role = if retried {
+                    format!("{} [retry]", t.role)
+                } else {
+                    t.role.clone()
+                };
                 rows.push(ui.subagent_tree_row_with_skill(
                     i + 1 == count,
                     t.index,
                     &t.name,
-                    &t.role,
+                    &display_role,
                     t.assigned_skill.as_deref(),
                     vis,
                     frame,
@@ -1165,7 +1288,7 @@ LANGUAGE RULE: Never use Sinhala Unicode script (U+0D80-U+0DFF). When replying i
 MEMORY RULE: If Persistent Repo Memory below contains prior turns, audits, or decisions from earlier sessions on this repository, use them directly when answering recall questions instead of claiming you have no history.
 Choose exactly one `action` in strict JSON (always include `service_names`, use `[]` when not starting/stopping services):
 - \"reply\": normal conversation or clarifying Q&A (rounds=null, subagents=[], service_names=[]).
-- \"discuss_with_agy\": when the owner wants you to discuss, review, audit, debate, or (when Session Access is edit/auto/full) scaffold greenfield projects, create reports, or apply scoped fixes & QA loops with AGY sub-agents. Return 1 to {MAX_SUBAGENTS} focused `subagents` briefs (each with short slug `name`, `role`, `task`, optional `skill` ID from the enabled Skill Routing list above or `null`, and optional concise `skill_note` explaining HOW that agent should apply the skill or `null`). YOU decide `rounds` dynamically between 1 and {MAX_DEBATE_ROUNDS} based on task complexity (e.g., 1-2 for quick checks, 3-6 for audits/fixes, 6-12 for full greenfield build + test + QA + re-audit loops; stop early as soon as done), service_names=[]. SEQUENCING RULE: Round 1 sub-agents run in parallel! Never assign a verifier/QA agent to inspect a brand-new or edited deliverable in the same round as the writer producing it — have the writer finish first in Round 1 (leaving the verifier idle or doing independent read-only checks), then dispatch verification in a follow-up round after the file is written.
+- \"discuss_with_agy\": when the owner wants you to discuss, review, audit, debate, or (when Session Access is edit/auto/full) scaffold greenfield projects, create reports, or apply scoped fixes & QA loops with AGY sub-agents. Return 1 to {MAX_SUBAGENTS} focused `subagents` briefs (each with short slug `name`, `role`, `task`, optional `skill` ID from the enabled Skill Routing list above or `null`, and optional concise `skill_note` explaining HOW that agent should apply the skill or `null`). YOU decide `rounds` dynamically between 1 and {MAX_DEBATE_ROUNDS} based on task complexity (e.g., 1-2 for quick checks, 3-6 for audits/fixes, 6-12 for full greenfield build + test + QA + re-audit loops; stop early as soon as done), service_names=[]. SEQUENCING RULE: Round 1 sub-agents run in parallel! Never assign a verifier/QA agent to inspect a brand-new or edited deliverable in the same wave as the writer producing it — set `depends_on: [\"<writer-name>\"]` on the verifier brief (or dispatch verification in a follow-up round) so the writer finishes first.
 - \"build_plan\": when the owner asks to start coding/building a formal multi-milestone roadmap after discussion (rounds=null, subagents=[], service_names=[]).
 - \"start_service\": when the owner asks to run/start a local web app, frontend, backend, or dev server! Put exact detected service name(s) in `service_names` (e.g. `[\"frontend\"]` or `[\"backend\", \"frontend\"]` or `[\"dev\"]`). QTR will ask owner confirmation (or auto-approve in `full` mode), launch in a background process group without blocking chat, check startup health/URL, and capture logs! (rounds=null, subagents=[]).
 - \"stop_service\": when the owner asks to stop/close running background dev server(s) (e.g. `service_names: [\"all\"]` or `[\"frontend\"]`). QTR cleanly terminates the process group(s). (rounds=null, subagents=[]).\n\n\
@@ -1213,5 +1336,72 @@ mod tests {
         assert!(parsed.denied_actions.is_empty());
         assert_eq!(parsed.total_tokens, Some(120));
         assert_eq!(parsed.conversation_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn auto_retry_skips_success_denials_and_hard_errors() {
+        let ok_env = ParsedAgyEnvelope {
+            ok: true,
+            reply: "done".to_string(),
+            denied_actions: vec![],
+            total_tokens: None,
+            thinking_tokens: None,
+            conversation_id: None,
+        };
+        assert!(!should_auto_retry_subagent(&ok_env));
+
+        let denied_env = ParsedAgyEnvelope {
+            ok: false,
+            reply: "permission denied for: Bash".to_string(),
+            denied_actions: vec!["Bash".to_string()],
+            total_tokens: None,
+            thinking_tokens: None,
+            conversation_id: None,
+        };
+        assert!(!should_auto_retry_subagent(&denied_env));
+
+        let invalid_model = ParsedAgyEnvelope {
+            ok: false,
+            reply: "exit Some(1): invalid model selection".to_string(),
+            denied_actions: vec![],
+            total_tokens: None,
+            thinking_tokens: None,
+            conversation_id: None,
+        };
+        assert!(!should_auto_retry_subagent(&invalid_model));
+
+        let transient = ParsedAgyEnvelope {
+            ok: false,
+            reply: "exit Some(1): unexpected EOF from stream".to_string(),
+            denied_actions: vec![],
+            total_tokens: None,
+            thinking_tokens: None,
+            conversation_id: Some("cid-1".to_string()),
+        };
+        assert!(should_auto_retry_subagent(&transient));
+    }
+
+    #[test]
+    fn partition_into_waves_orders_dependencies_and_handles_cycles() {
+        let brief = |name: &str, deps: &[&str]| SubagentBrief {
+            name: name.to_string(),
+            role: "Role".to_string(),
+            task: "Task".to_string(),
+            skill: None,
+            skill_note: None,
+            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+        };
+        let waves = partition_into_waves(&[
+            brief("verifier", &["writer"]),
+            brief("writer", &[]),
+            brief("researcher", &[]),
+        ]);
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], vec![1, 2]);
+        assert_eq!(waves[1], vec![0]);
+
+        let cyc = partition_into_waves(&[brief("a", &["b"]), brief("b", &["a"])]);
+        assert_eq!(cyc.len(), 1);
+        assert_eq!(cyc[0], vec![0, 1]);
     }
 }

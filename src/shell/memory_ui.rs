@@ -56,6 +56,167 @@ pub(super) fn clear_input_history(state_dir: &Path) {
     }
 }
 
+pub(super) fn handle_stats_command(
+    repo_memory: &RepoMemory,
+    state_dir: &Path,
+    history_len: usize,
+    ui: Ui,
+) {
+    let ms = repo_memory.stats_snapshot();
+    let disk_bytes = RepoMemory::disk_size_bytes(state_dir);
+    let audit_path = crate::audit::audit_path(state_dir);
+    let (audit_line, audit_breakdown) = if audit_path.exists() {
+        let check = crate::audit::verify_chain(state_dir);
+        let entries = crate::audit::read_entries(&audit_path).unwrap_or_default();
+        let mut actors = std::collections::BTreeMap::<String, usize>::new();
+        for e in &entries {
+            if !e.actor.is_empty() {
+                *actors.entry(e.actor.clone()).or_default() += 1;
+            }
+        }
+        let breakdown = if actors.is_empty() {
+            "none recorded yet".to_string()
+        } else {
+            actors
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let status = if check.valid { "VALID" } else { "TAMPERED" };
+        (
+            format!("{} event(s) · chain={status}", entries.len()),
+            breakdown,
+        )
+    } else {
+        ("0 events (no audit.jsonl yet)".to_string(), "—".to_string())
+    };
+    let lines = vec![
+        format!(
+            "Memory:    {} turn(s) · {} digest(s) · ~{} tok · {} B",
+            ms.total_turns, ms.digest_count, ms.approx_tokens, disk_bytes
+        ),
+        format!(
+            "Breakdown: chat={} · audit/debate={} · verify={} · speakers={}",
+            ms.chat_turns, ms.discussion_turns, ms.verify_turns, ms.unique_speakers
+        ),
+        format!("History:   {history_len} saved prompt(s)"),
+        format!("Audit Log: {audit_line}"),
+        format!("Actors:    {audit_breakdown}"),
+        "Tip:       Read-only local summary (use /limit for live account quota).".to_string(),
+    ];
+    ui.notice_card("LOCAL STATS & TELEMETRY · QT LabX", &lines, Tone::Info);
+}
+
+pub(super) fn render_session_export_md(
+    worktree: &Path,
+    repo_memory: &RepoMemory,
+    history_len: usize,
+) -> String {
+    let ms = repo_memory.stats_snapshot();
+    let mut md = format!(
+        "# QTR Session Export\n\n\
+- **Workspace:** `{}`\n\
+- **QTR Version:** `{}`\n\
+- **Turns:** {} (chat={}, audit/debate={}, verify={})\n\
+- **Approx Stored Tokens:** ~{}\n\
+- **Saved Input Prompts:** {}\n\n---\n\n## Conversation & Audit Log\n\n",
+        worktree.display(),
+        env!("CARGO_PKG_VERSION"),
+        ms.total_turns,
+        ms.chat_turns,
+        ms.discussion_turns,
+        ms.verify_turns,
+        ms.approx_tokens,
+        history_len
+    );
+    if repo_memory.turns().is_empty() {
+        md.push_str("_(No recorded turns yet.)_\n");
+    } else {
+        for t in repo_memory.turns() {
+            md.push_str(&format!(
+                "### #{} · {} `{}`\n\n{}\n\n",
+                t.id,
+                t.speaker,
+                t.kind.tag(),
+                redact_secrets(&t.text)
+            ));
+        }
+    }
+    md
+}
+
+pub(super) fn handle_export_command(
+    worktree: &Path,
+    state_dir: &Path,
+    repo_memory: &RepoMemory,
+    history_len: usize,
+    arg_rest: &str,
+    ui: Ui,
+) {
+    let md = render_session_export_md(worktree, repo_memory, history_len);
+    let out_path = if arg_rest.trim().is_empty() {
+        let dir = state_dir.join("exports");
+        if let Err(e) = fs::create_dir_all(&dir) {
+            ui.step_rust(
+                "EXPORT",
+                &format!("failed to create export dir: {e}"),
+                false,
+            );
+            return;
+        }
+        set_private_dir_permissions(&dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        dir.join(format!("qtr-session-{ts}.md"))
+    } else {
+        let name = arg_rest.trim();
+        // Keep exports strictly inside state_dir/exports when user supplies a filename.
+        let safe_name: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        let file = if safe_name.is_empty() || safe_name.contains("..") {
+            ui.step_rust(
+                "EXPORT",
+                "invalid filename (use simple letters/numbers, e.g. `/export audit.md`)",
+                false,
+            );
+            return;
+        } else if safe_name.ends_with(".md") {
+            safe_name
+        } else {
+            format!("{safe_name}.md")
+        };
+        let dir = state_dir.join("exports");
+        if let Err(e) = fs::create_dir_all(&dir) {
+            ui.step_rust(
+                "EXPORT",
+                &format!("failed to create export dir: {e}"),
+                false,
+            );
+            return;
+        }
+        set_private_dir_permissions(&dir);
+        dir.join(file)
+    };
+
+    match open_private_write(&out_path, true).and_then(|mut f| f.write_all(md.as_bytes())) {
+        Ok(()) => ui.step_rust(
+            "EXPORT",
+            &format!(
+                "saved {} turn(s) (secret-redacted) to `{}`",
+                repo_memory.turn_count(),
+                out_path.display()
+            ),
+            true,
+        ),
+        Err(e) => ui.step_rust("EXPORT", &format!("failed to write export: {e}"), false),
+    }
+}
+
 pub(super) fn handle_memory_reset(
     repo_memory: &mut RepoMemory,
     state_dir: &Path,
@@ -219,5 +380,27 @@ mod tests {
         clear_input_history(&dir);
         assert!(load_input_history(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_and_export_markdown_include_turns_and_redact_secrets() {
+        let mut mem = RepoMemory::default();
+        mem.record("Owner", crate::memory::MemoryKind::Chat, "Audit the repo");
+        mem.record(
+            "AGY-LEAD",
+            crate::memory::MemoryKind::Discussion,
+            "Found secret token=sk-1234567890abcdef1234567890",
+        );
+        let st = mem.stats_snapshot();
+        assert_eq!(st.total_turns, 2);
+        assert_eq!(st.chat_turns, 1);
+        assert_eq!(st.discussion_turns, 1);
+        assert_eq!(st.unique_speakers, 2);
+
+        let md = render_session_export_md(Path::new("/tmp/demo"), &mem, 5);
+        assert!(md.contains("# QTR Session Export"));
+        assert!(md.contains("Audit the repo"));
+        assert!(!md.contains("sk-1234567890"));
+        assert!(md.contains("REDACTED"));
     }
 }

@@ -2,6 +2,24 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.13.0] — 2026-12-20
+
+### Added / Fixed
+- **`/stats` dashboard (`src/memory.rs`, `src/shell/memory_ui.rs`, `src/shell/mod.rs`):** Shows local memory breakdown (chat/audit/verify, approx stored tokens, disk bytes, unique speakers), saved history count, audit chain status, and actor counts.
+- **`/export [file.md]` (`src/shell/memory_ui.rs`, `src/shell/mod.rs`):** Exports persistent repo memory to a secret-redacted Markdown file under `<state_dir>/exports/`.
+- **Custom agent profiles `.qtr/agents.toml` (`src/agents.rs`, `src/chat.rs`):** Loads validated reusable specialist personas and injects them into the Lead catalog.
+- **`depends_on` wave DAG (`src/schemas.rs`, `src/chat.rs`):** Orders sub-agent briefs into sequential topological waves (parallel inside each wave, cycle-safe fallback) so writers finish before dependent verifiers start. Also fixed `CODEX_CHAT_SCHEMA` `rounds` maximum (`5` → `12`).
+- **Port-conflict auto-detection (`src/services.rs`):** Fails fast when `expected_port` is already occupied externally and suggests the next free loopback TCP port (`find_next_free_port`).
+- **`qtr pkg` host package helper (`src/pkg.rs`, `src/cli.rs`, `src/main.rs`):** Safe argv-only allowlist (`npm`, `pnpm`, `yarn`, `cargo`, `pip`, `pip3`, `flutter`, `dart`), dry-run by default, explicit confirmation on `--execute`, logged to `audit.jsonl`.
+- **Live sub-agent `[retry]` indicator (`src/chat.rs`):** Marks auto-retried sub-agents with `[retry]` in the live parallel pool tree row.
+- **PR review comment formatter (`src/github_pr.rs`):** Added `qtr pr comment` outputting CI-ready secret-redacted Markdown for piping into `gh pr comment --body-file -`.
+
+## [0.12.3] — 2026-12-20
+
+### Added / Fixed
+- **Crash-safe input history (`src/shell/mod.rs`):** Saves `history.json` immediately after each entered command/prompt (in addition to `/exit` and EOF), matching `memory.json`'s immediate per-turn persistence (`record_and_save`) so mid-chat disconnects or `Ctrl+C` never lose session history.
+- **Bounded automatic sub-agent retry (`src/chat.rs`):** `run_parallel_agy_tasks` now automatically retries once on transient sub-agent crashes/EOF/timeouts (resuming `conversation_id` when returned), while strictly skipping permission denials, invalid model/flag errors, and auth failures.
+
 ## [0.12.2] — 2026-12-20
 
 ### Fixed

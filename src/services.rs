@@ -239,6 +239,22 @@ impl ServiceManager {
             }
         }
 
+        // Fail fast with an actionable suggestion when expected_port is already bound externally.
+        if let Some(port) = spec.expected_port
+            && tcp_port_open(port)
+        {
+            let hint = find_next_free_port(port.saturating_add(1))
+                .map(|p| format!(" (next free port: {p})"))
+                .unwrap_or_default();
+            return Err(RunnerError::new(
+                StopKind::PreflightFailed,
+                format!(
+                    "port {port} for service '{}' is already in use by another process{hint}; stop that process or change the service port",
+                    spec.name
+                ),
+            ));
+        }
+
         fs::create_dir_all(&self.logs_dir).map_err(|e| {
             RunnerError::new(
                 StopKind::IoError,
@@ -279,7 +295,9 @@ impl ServiceManager {
         #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| {
-                libc::setsid();
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -931,6 +949,11 @@ pub fn tail_log_file(path: &Path, max_lines: usize) -> Vec<String> {
         .collect()
 }
 
+/// Finds the first available loopback TCP port starting at `start` (checks up to 32 ports).
+pub fn find_next_free_port(start: u16) -> Option<u16> {
+    (start..=start.saturating_add(31)).find(|&p| !tcp_port_open(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1114,42 @@ cwd = "../outside"
         assert_eq!(stopped, vec!["web"]);
         assert_eq!(mgr.active_count(), 0);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn port_conflict_returns_error_with_next_free_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let next = find_next_free_port(port).unwrap();
+        assert_ne!(next, port);
+
+        let root = std::env::temp_dir().join(format!(
+            "qtr-port-conflict-{}-{}",
+            std::process::id(),
+            crate::state::make_run_id()
+        ));
+        let qtr_dir = root.join(".qtr");
+        fs::create_dir_all(&qtr_dir).unwrap();
+        fs::write(
+            qtr_dir.join("services.toml"),
+            format!(
+                r#"
+[[services]]
+name = "api"
+program = "echo"
+args = ["hi"]
+expected_port = {port}
+"#
+            ),
+        )
+        .unwrap();
+        let mut mgr = ServiceManager::new(&root, &root.join("state"));
+        let err = mgr.start_service("api", None).unwrap_err();
+        assert!(err.message.contains("already in use"));
+        assert!(err.message.contains("next free port"));
+
+        drop(listener);
         let _ = fs::remove_dir_all(&root);
     }
 }

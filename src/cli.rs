@@ -20,6 +20,7 @@ pub enum Command {
     Policy,
     Worktree,
     Pr,
+    Pkg,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +192,20 @@ impl CliArgs {
                     explicit_subcommand = true;
                     if raw_args.first().is_some_and(|a| !a.starts_with('-')) {
                         out.completion_shell = Some(raw_args.remove(0));
+                    }
+                }
+                "pkg" => {
+                    out.command = Command::Pkg;
+                    raw_args.remove(0);
+                    explicit_subcommand = true;
+                    for a in raw_args.drain(..) {
+                        if a == "--execute" {
+                            out.execute = true;
+                        } else if a == "--help" || a == "-h" {
+                            out.help = true;
+                        } else {
+                            out.sub_args.push(a);
+                        }
                     }
                 }
                 "audit" | "policy" | "worktree" | "pr" => {

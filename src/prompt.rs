@@ -275,6 +275,18 @@ const COMMANDS: &[CommandSpec] = &[
         takes_arg: true,
     },
     CommandSpec {
+        cmd: "/export",
+        display: "/export [file.md]",
+        desc: "Export session memory to secret-redacted Markdown",
+        takes_arg: true,
+    },
+    CommandSpec {
+        cmd: "/stats",
+        display: "/stats",
+        desc: "Show local memory, audit, and provider call stats",
+        takes_arg: false,
+    },
+    CommandSpec {
         cmd: "/memory",
         display: "/memory [search|clear]",
         desc: "Inspect or BM25-search persistent repo memory",

@@ -106,6 +106,25 @@ pub fn run(args: &CliArgs, cfg: &Config, ui: Ui) -> Result<RunOutcome, RunnerErr
         (cp, false)
     };
     let repo_policy = crate::policy::load_policy(worktree)?;
+    let policy_bytes = serde_json::to_vec(&repo_policy).map_err(|error| {
+        RunnerError::new(
+            StopKind::ConfigError,
+            format!("serialize run policy: {error}"),
+        )
+    })?;
+    let policy_identity = crate::audit::sha256_hex(&policy_bytes);
+    if cp
+        .policy_identity
+        .as_ref()
+        .is_some_and(|saved| saved != &policy_identity)
+    {
+        return Err(RunnerError::new(
+            StopKind::PreflightFailed,
+            "repository policy changed since the checkpoint was written",
+        ));
+    }
+    cp.policy_identity = Some(policy_identity);
+
     if let Some(ref pol) = repo_policy {
         if let Some(v) = pol.check_commit_allowed(commit_accepted) {
             return Err(RunnerError::new(StopKind::ConfigError, v.message));
@@ -239,6 +258,7 @@ pub fn run(args: &CliArgs, cfg: &Config, ui: Ui) -> Result<RunOutcome, RunnerErr
         resume_mode,
         max_milestones,
         commit_accepted,
+        repo_policy.as_ref(),
         run_start,
         wall_limit,
         ui,
@@ -323,6 +343,7 @@ fn execute_loop(
     resume_mode: bool,
     max_milestones: u32,
     commit_accepted: bool,
+    repo_policy: Option<&crate::policy::PolicyConfig>,
     run_start: Instant,
     wall_limit: Duration,
     ui: Ui,
@@ -379,6 +400,7 @@ fn execute_loop(
             cp,
             &mut ledger,
             skill_section.as_deref(),
+            repo_policy,
             use_resume_for_first && is_first,
             is_first,
             explicit_next_id.as_deref(),
@@ -405,8 +427,9 @@ fn execute_loop(
         let ms_fixes = cp.milestone_correction_calls;
 
         let mut committed_sha = None;
+        verify_candidate(worktree, cp)?;
         if commit_accepted {
-            if let Some(pol) = crate::policy::load_policy(worktree)? {
+            if let Some(pol) = repo_policy {
                 let diff_lines = crate::git::diff_line_count(worktree);
                 let violations = pol.check_changes(&cp.changed_paths, diff_lines);
                 if let Some(first) = violations.first() {
@@ -540,6 +563,7 @@ fn execute_single_milestone(
     cp: &mut Checkpoint,
     ledger: &mut MilestoneLedger,
     skill_section: Option<&str>,
+    repo_policy: Option<&crate::policy::PolicyConfig>,
     resume_mode: bool,
     is_first_in_run: bool,
     forced_next_id: Option<&str>,
@@ -774,6 +798,7 @@ fn execute_single_milestone(
             cfg,
             worktree,
             milestone,
+            repo_policy,
             schemas,
             cp,
             ledger,
@@ -785,7 +810,7 @@ fn execute_single_milestone(
             wall_limit,
             ui,
         )?;
-    } else if resume_check_fix {
+    } else if resume_check_fix || skip_to_review {
         ui.step_rust(
             "RESUME CHECK-FIX",
             &format!(
@@ -799,6 +824,7 @@ fn execute_single_milestone(
             cfg,
             worktree,
             milestone,
+            repo_policy,
             schemas,
             cp,
             ledger,
@@ -936,6 +962,7 @@ fn execute_single_milestone(
 
         match decision {
             ReviewDecision::Accept => {
+                verify_candidate(worktree, cp)?;
                 if let Some(ref next_id) = review.next_milestone_id
                     && !next_id.is_empty()
                 {
@@ -1046,6 +1073,7 @@ fn execute_single_milestone(
                     cfg,
                     worktree,
                     milestone,
+                    repo_policy,
                     schemas,
                     cp,
                     ledger,
@@ -1078,6 +1106,7 @@ fn run_inner_check_fix_loop(
     cfg: &Config,
     worktree: &Path,
     milestone: &MilestoneConfig,
+    repo_policy: Option<&crate::policy::PolicyConfig>,
     schemas: &SchemaFiles,
     cp: &mut Checkpoint,
     ledger: &mut MilestoneLedger,
@@ -1108,6 +1137,7 @@ fn run_inner_check_fix_loop(
             cfg,
             worktree,
             milestone,
+            repo_policy,
             cp,
             store,
             run_start,
@@ -1227,6 +1257,7 @@ fn verify_git_and_checks(
     cfg: &Config,
     worktree: &Path,
     milestone: &MilestoneConfig,
+    repo_policy: Option<&crate::policy::PolicyConfig>,
     cp: &mut Checkpoint,
     store: &StateStore,
     run_start: Instant,
@@ -1234,6 +1265,7 @@ fn verify_git_and_checks(
     ui: Ui,
     fail_fast: bool,
 ) -> Result<bool, RunnerError> {
+    let candidate = crate::git::candidate_identity(worktree, &cp.starting_head)?;
     let report = collect_changes(worktree, &cp.starting_head, 2048)?;
     cp.changed_paths = report.changed_paths.clone();
     cp.diff_stat = report.diff_stat.clone();
@@ -1246,7 +1278,7 @@ fn verify_git_and_checks(
         ),
     );
     enforce_allowed_paths(&report.changed_paths, &milestone.allowed_paths)?;
-    if let Some(pol) = crate::policy::load_policy(worktree)? {
+    if let Some(pol) = repo_policy {
         let diff_lines = crate::git::diff_line_count(worktree);
         if let Some(first) = pol.check_changes(&report.changed_paths, diff_lines).first() {
             let _ = crate::audit::append_event(
@@ -1432,8 +1464,23 @@ fn verify_git_and_checks(
         }
     }
 
+    cp.candidate_identity = all_passed.then_some(candidate);
+    if all_passed {
+        verify_candidate(worktree, cp)?;
+    }
     cp.checks = checks;
     Ok(all_passed)
+}
+
+fn verify_candidate(worktree: &Path, checkpoint: &Checkpoint) -> Result<(), RunnerError> {
+    let actual = crate::git::candidate_identity(worktree, &checkpoint.starting_head)?;
+    if checkpoint.candidate_identity.as_deref() != Some(actual.as_str()) {
+        return Err(RunnerError::new(
+            StopKind::OutOfScopeChange,
+            "worktree contents or Git index changed since checks began",
+        ));
+    }
+    Ok(())
 }
 
 fn run_single_check_cmd(
