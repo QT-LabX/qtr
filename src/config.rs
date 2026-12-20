@@ -300,6 +300,10 @@ pub struct EnginePreferences {
     #[serde(default)]
     pub active_skill: Option<String>,
     #[serde(default)]
+    pub skill_mode: Option<String>,
+    #[serde(default)]
+    pub disabled_skills: Vec<String>,
+    #[serde(default)]
     pub subagent_timeout_secs: Option<u64>,
     #[serde(default)]
     pub max_parallel_subagents: Option<usize>,

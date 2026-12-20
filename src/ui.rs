@@ -1,22 +1,76 @@
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, MilestoneConfig};
 use crate::limits::{QuotaBucket, QuotaInfo};
 use crate::providers::DetectedCli;
 use crate::sanitize::sanitize_and_truncate;
+use crate::skills::{LocalSkillSearchHit, MAX_SKILL_BYTES, OnlineSkillHit};
 use crate::state::Checkpoint;
 
-// QT LabX Official Brand & OLED Terminal Palette (Obsidian Zinc + Pure White + Crimson Gradient)
-const RGB_WHITE: (u8, u8, u8) = (255, 255, 255); // #FFFFFF pure white ("QT Lab" wordmark)
-const RGB_FG: (u8, u8, u8) = (244, 244, 245); // #F4F4F5 zinc-100 primary text
-const RGB_MUTED: (u8, u8, u8) = (161, 161, 170); // #A1A1AA zinc-400 secondary text
-const RGB_DIM: (u8, u8, u8) = (113, 113, 122); // #71717A zinc-500 dim captions
-const RGB_BORDER: (u8, u8, u8) = (63, 63, 70); // #3F3F46 zinc-700 neutral hairline border
+/// Minimum supported layout width (prevents crushed borders in tiny split panes).
+pub const MIN_UI_WIDTH: usize = 52;
+/// Width below which cards switch to compact stacked layout.
+pub const COMPACT_BREAKPOINT: usize = 78;
+/// Width above which layout switches to wide presentation (clamped at `MAX_UI_WIDTH`).
+pub const WIDE_BREAKPOINT: usize = 104;
+/// Maximum readable card width (prevents unreadable stretching on ultrawide monitors).
+pub const MAX_UI_WIDTH: usize = 108;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutTier {
+    Compact,
+    Standard,
+    Wide,
+}
+
+pub fn clamp_term_width(cols: usize) -> usize {
+    cols.clamp(MIN_UI_WIDTH, MAX_UI_WIDTH)
+}
+
+fn detect_term_width(is_tty: bool) -> usize {
+    let ioctl_cols = if is_tty {
+        let mut ws = MaybeUninit::<libc::winsize>::zeroed();
+        let rc = unsafe {
+            libc::ioctl(
+                std::io::stdout().as_raw_fd(),
+                libc::TIOCGWINSZ,
+                ws.as_mut_ptr(),
+            )
+        };
+        if rc == 0 {
+            let c = unsafe { ws.assume_init() }.ws_col as usize;
+            (c >= 20).then_some(c)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let raw = ioctl_cols
+        .or_else(|| {
+            std::env::var("COLUMNS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&w| w >= 20)
+        })
+        .unwrap_or(96);
+    clamp_term_width(raw)
+}
+
+// QT LabX Official Brand & Calm High-Contrast Terminal Palette
+const RGB_WHITE: (u8, u8, u8) = (255, 255, 255); // #FFFFFF pure white (wordmark & card titles)
+const RGB_FG: (u8, u8, u8) = (238, 238, 242); // #EEEEF2 soft off-white primary text
+const RGB_MUTED: (u8, u8, u8) = (176, 176, 186); // #B0B0BA calm readable descriptions
+const RGB_DIM: (u8, u8, u8) = (132, 132, 144); // #848490 readable subtle metadata
+const RGB_BORDER: (u8, u8, u8) = (92, 92, 102); // #5C5C66 crisp neutral slate border
 const RGB_BRAND: (u8, u8, u8) = (239, 35, 41); // #EF2329 QT LabX signature crimson
-const RGB_BRAND_SOFT: (u8, u8, u8) = (251, 113, 133); // #FB7185 soft crimson highlight
 const RGB_BRAND_GRAD: [(u8, u8, u8); 5] = [
     (255, 42, 48), // top highlight crimson
     (235, 30, 36), // vivid QT LabX red
@@ -93,36 +147,29 @@ impl Ui {
     pub fn auto(no_color: bool) -> Self {
         let env_no_color = std::env::var_os("NO_COLOR").is_some();
         let is_tty = std::io::stdout().is_terminal();
-        let ioctl_cols = if is_tty {
-            let mut ws = MaybeUninit::<libc::winsize>::zeroed();
-            let rc = unsafe {
-                libc::ioctl(
-                    std::io::stdout().as_raw_fd(),
-                    libc::TIOCGWINSZ,
-                    ws.as_mut_ptr(),
-                )
-            };
-            if rc == 0 {
-                let c = unsafe { ws.assume_init() }.ws_col as usize;
-                (c >= 60).then_some(c)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let term_width = ioctl_cols
-            .or_else(|| {
-                std::env::var("COLUMNS")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&w| w >= 60)
-            })
-            .unwrap_or(96)
-            .clamp(72, 106);
+        let term_width = detect_term_width(is_tty);
         Self {
             color: !no_color && !env_no_color && is_tty,
             term_width,
+        }
+    }
+
+    /// Re-reads current terminal dimensions (`TIOCGWINSZ` / `COLUMNS`) so resizing the
+    /// terminal window mid-session immediately adapts cards, tables, and rules.
+    pub fn refresh_width(&mut self) {
+        let is_tty = std::io::stdout().is_terminal();
+        if is_tty {
+            self.term_width = detect_term_width(true);
+        }
+    }
+
+    pub fn layout_tier(&self) -> LayoutTier {
+        if self.term_width < COMPACT_BREAKPOINT {
+            LayoutTier::Compact
+        } else if self.term_width <= WIDE_BREAKPOINT {
+            LayoutTier::Standard
+        } else {
+            LayoutTier::Wide
         }
     }
 
@@ -158,9 +205,6 @@ impl Ui {
     pub fn brand(&self, text: &str) -> String {
         self.rgb(RGB_BRAND, text, true)
     }
-    pub fn brand_soft(&self, text: &str) -> String {
-        self.rgb(RGB_BRAND_SOFT, text, false)
-    }
     pub fn brand_wordmark(&self) -> String {
         format!("{}{}", self.white("QT Lab"), self.brand("X"))
     }
@@ -181,7 +225,8 @@ impl Ui {
     }
 
     /// Flagship unified QT LabX startup hero + session cockpit card.
-    /// Shows white `QT Lab` + 5-step crimson-gradient circuit `X` + mode badge + aligned session metadata.
+    /// Responsive across 3 tiers: side-by-side circuit-X logo (wide/standard), stacked logo (medium),
+    /// and sleek single-line compact brand header (narrow split panes >= 52 cols).
     pub fn startup_hero_card(
         &self,
         mode_label: &str,
@@ -191,10 +236,14 @@ impl Ui {
     ) {
         let inner = self.term_width.saturating_sub(4);
         let pill = self.status_pill(mode_label, tone);
-        let eng_badge = match engine_mode {
-            "agy-solo" => self.agy_lead("AGY-SOLO"),
-            "dual" => self.codex("DUAL RELAY"),
-            _ => self.amber("SAVED-PLAN"),
+        let eng_badge = if engine_mode == "agy-solo" {
+            self.agy_lead("AGY-SOLO")
+        } else if engine_mode == "dual" {
+            self.codex("DUAL RELAY")
+        } else if let Some(pair) = engine_mode.strip_prefix("dual:") {
+            self.codex(&format!("DUAL · {}", pair.to_uppercase()))
+        } else {
+            self.amber("SAVED-PLAN")
         };
 
         let mut lines = Vec::new();
@@ -202,7 +251,7 @@ impl Ui {
 
         if inner >= 86 {
             let right_panel = [
-                format!("{}  {}", self.white("QTR"), self.brand("v0.3.0")),
+                format!("{}  {}", self.white("QTR"), self.brand("v0.4.0")),
                 self.muted("Multi-Engine AI Coordinator"),
                 self.brand_rule(28),
                 pill.clone(),
@@ -218,7 +267,7 @@ impl Ui {
                 let left_x = self.rgb(RGB_BRAND_GRAD[i], LOGO_X_CIRCUIT[i], true);
                 lines.push(format!("  {left_qt} {left_x}    {}", right_panel[i]));
             }
-        } else {
+        } else if inner >= 56 {
             for i in 0..5 {
                 let left_qt = self.rgb(RGB_WHITE, LOGO_QT_LAB[i], true);
                 let left_x = self.rgb(RGB_BRAND_GRAD[i], LOGO_X_CIRCUIT[i], true);
@@ -226,19 +275,31 @@ impl Ui {
             }
             lines.push(String::new());
             lines.push(format!(
-                "  {} {}  {pill}  {}  {} {}",
+                "  {} {}  {pill}  {eng_badge}",
                 self.white("QTR"),
-                self.brand("v0.3.0"),
-                self.dim("·"),
-                self.dim("Built by"),
-                self.brand_wordmark()
+                self.brand("v0.4.0"),
             ));
+        } else {
+            // Compact split-pane layout (< 60 cols total): crisp 2-line brand header, zero wrap!
+            lines.push(format!(
+                "  {} {}  {} {}",
+                self.brand("◆"),
+                self.brand_wordmark(),
+                self.white("QTR"),
+                self.brand("v0.4.0")
+            ));
+            lines.push(format!("  {pill}  {eng_badge}"));
         }
         lines.push(String::new());
         lines.push(self.brand_rule(inner));
+        let key_w = if inner < 60 { 8 } else { 10 };
         for (k, v) in meta {
-            let key = self.dim(&format!("{k:<10}"));
-            let val_budget = inner.saturating_sub(11);
+            let key = self.dim(&format!(
+                "{:<width$}",
+                truncate_chars(k, key_w),
+                width = key_w
+            ));
+            let val_budget = inner.saturating_sub(key_w + 1);
             let val = self.fg(&truncate_chars(v, val_budget));
             lines.push(format!("{key} {val}"));
         }
@@ -300,21 +361,40 @@ impl Ui {
     /// Clean, spacious header card with QT LabX signature mark, mode pill, and aligned metadata.
     pub fn header(&self, mode: &str, tone: Tone, meta: &[(&str, String)]) {
         let inner = self.term_width.saturating_sub(4);
-        let brand = format!(
+        let full_brand = format!(
             "{} {}  {}  {}",
             self.brand("◆"),
             self.white("QTR"),
             self.brand_wordmark(),
             self.muted("Relay · Multi-Engine Coordinator")
         );
+        let compact_brand = format!(
+            "{} {}  {}",
+            self.brand("◆"),
+            self.white("QTR"),
+            self.brand_wordmark()
+        );
         let pill = self.status_pill(mode, tone);
-        let top_gap = inner.saturating_sub(visible_len(&brand) + visible_len(&pill));
-        let top_line = format!("{brand}{}{pill}", " ".repeat(top_gap));
-
-        let mut lines = vec![top_line, self.brand_rule(inner)];
+        let mut lines = Vec::new();
+        if visible_len(&full_brand) + 2 + visible_len(&pill) <= inner {
+            let gap = inner.saturating_sub(visible_len(&full_brand) + visible_len(&pill));
+            lines.push(format!("{full_brand}{}{pill}", " ".repeat(gap)));
+        } else if visible_len(&compact_brand) + 2 + visible_len(&pill) <= inner {
+            let gap = inner.saturating_sub(visible_len(&compact_brand) + visible_len(&pill));
+            lines.push(format!("{compact_brand}{}{pill}", " ".repeat(gap)));
+        } else {
+            lines.push(compact_brand);
+            lines.push(pill);
+        }
+        lines.push(self.brand_rule(inner));
+        let key_w = if inner < 60 { 8 } else { 10 };
         for (k, v) in meta {
-            let key = self.dim(&format!("{k:<10}"));
-            let val_budget = inner.saturating_sub(11);
+            let key = self.dim(&format!(
+                "{:<width$}",
+                truncate_chars(k, key_w),
+                width = key_w
+            ));
+            let val_budget = inner.saturating_sub(key_w + 1);
             let val = self.fg(&truncate_chars(v, val_budget));
             lines.push(format!("{key} {val}"));
         }
@@ -586,6 +666,7 @@ impl Ui {
     }
 
     /// Clean, grouped quick-start dock styled in QT LabX white + crimson + zinc.
+    /// Wraps cleanly within `self.term_width` on narrow split panes.
     pub fn command_bar(&self) {
         let groups = [
             (
@@ -605,26 +686,48 @@ impl Ui {
                 ][..],
             ),
         ];
+        let max_w = self.term_width;
+        let label_w = if self.layout_tier() == LayoutTier::Compact {
+            9
+        } else {
+            10
+        };
         println!();
         for (label, cmds) in groups {
-            let rendered = cmds
-                .iter()
-                .map(|c| {
-                    if let Some(rest) = c.strip_prefix('/') {
-                        format!("{}{}", self.brand("/"), self.white(rest))
-                    } else {
-                        self.white(c)
+            let prefix = format!("  {}  ", self.dim(&format!("{label:<label_w$}")));
+            let cont_indent = " ".repeat(label_w + 4);
+            let mut cur = prefix.clone();
+            let mut cur_vis = label_w + 4;
+            let mut first = true;
+            for c in cmds {
+                let styled = if let Some(rest) = c.strip_prefix('/') {
+                    format!("{}{}", self.brand("/"), self.white(rest))
+                } else {
+                    self.white(c)
+                };
+                let add_len = c.chars().count() + if first { 0 } else { 2 };
+                if !first && cur_vis + add_len > max_w {
+                    println!("{cur}");
+                    cur = format!("{cont_indent}{styled}");
+                    cur_vis = label_w + 4 + c.chars().count();
+                } else {
+                    if !first {
+                        cur.push_str("  ");
+                        cur_vis += 2;
                     }
-                })
-                .collect::<Vec<_>>()
-                .join("  ");
-            println!("  {}  {rendered}", self.dim(&format!("{label:<10}")));
+                    cur.push_str(&styled);
+                    cur_vis += c.chars().count();
+                }
+                first = false;
+            }
+            println!("{cur}");
         }
-        println!(
-            "\n  {}  {}",
-            self.brand("▸"),
-            self.muted("Type your goal directly, or press / for the live command palette (Tab completes, ↑/↓ picks).")
-        );
+        let tip = if self.layout_tier() == LayoutTier::Compact {
+            "Type a goal, or press / for commands (Tab completes)."
+        } else {
+            "Type your goal directly, or press / for the live command palette (Tab completes, ↑/↓ picks)."
+        };
+        println!("\n  {}  {}", self.brand("▸"), self.muted(tip));
     }
 
     /// Formats one in-place live thinking/working spinner line.
@@ -687,6 +790,7 @@ impl Ui {
     /// Displays all scanned AI CLIs on this machine (`✓ READY` vs `○ not installed`).
     pub fn detected_clis_card(&self, clis: &[DetectedCli]) {
         let inner = self.term_width.saturating_sub(4);
+        let compact = inner < 64;
         let mut lines = Vec::new();
         for c in clis {
             let (icon, status_txt) = if c.available {
@@ -705,9 +809,13 @@ impl Ui {
             } else {
                 self.dim(&format!("{:<12}", c.kind.display_name()))
             };
-            let cap_budget = inner.saturating_sub(34).max(16);
-            let caps = self.muted(&truncate_chars(c.kind.capabilities_note(), cap_budget));
-            lines.push(format!("  {icon}  {name} {status_txt} {caps}"));
+            if compact {
+                lines.push(format!("  {icon}  {name} {status_txt}"));
+            } else {
+                let cap_budget = inner.saturating_sub(34).max(16);
+                let caps = self.muted(&truncate_chars(c.kind.capabilities_note(), cap_budget));
+                lines.push(format!("  {icon}  {name} {status_txt} {caps}"));
+            }
         }
         self.render_box(
             Some("DETECTED AI CLIs · QT LabX"),
@@ -768,12 +876,19 @@ impl Ui {
     pub fn settings_card(&self, title: &str, rows: &[(String, String, String)], footer: &str) {
         let inner = self.term_width.saturating_sub(4);
         let mut lines = Vec::with_capacity(rows.len() + 2);
+        let label_w = rows
+            .iter()
+            .filter(|(k, _, _)| k != "—")
+            .map(|(_, l, _)| l.chars().count())
+            .max()
+            .unwrap_or(18)
+            .clamp(14, (inner / 2).max(16));
         for (key, label, value) in rows {
             if key == "—" {
                 lines.push(format!(
                     "  {} {}",
                     self.brand("▸"),
-                    self.brand_soft(&label.to_uppercase())
+                    self.white(&label.to_uppercase())
                 ));
                 continue;
             }
@@ -782,17 +897,128 @@ impl Ui {
             } else if value == "OFF" || value == "none" || value == "DRY RUN" {
                 self.dim(value)
             } else {
-                self.fg(value)
+                self.muted(value)
             };
+            let key_tag = self.brand(&format!("[{key:>2}]"));
+            let lab = self.bold(&format!(
+                "{:<width$}",
+                truncate_chars(label, label_w),
+                width = label_w
+            ));
+            let val_budget = inner.saturating_sub(label_w + 9).max(16);
             lines.push(format!(
-                "  {}  {}  {}",
-                self.brand(&format!("[{key:>2}]")),
-                self.white(&format!("{label:<18}")),
-                styled_val
+                "  {key_tag}  {lab}  {}",
+                if visible_len(&styled_val) > val_budget {
+                    self.muted(&truncate_chars(value, val_budget))
+                } else {
+                    styled_val
+                }
             ));
         }
-        lines.push(self.brand_rule(inner));
-        lines.push(self.muted(footer));
+        lines.push(String::new());
+        lines.push(self.rgb(RGB_BORDER, &"─".repeat(inner), false));
+        for f in wrap_words(footer, inner) {
+            lines.push(self.dim(&f));
+        }
+        self.render_box(Some(title), &lines, inner, RGB_BORDER);
+    }
+
+    /// Calm, high-readability 2-line card for local skill search & import lists (zero clipped descriptions).
+    pub fn skill_list_card(&self, title: &str, hits: &[LocalSkillSearchHit], footer: &str) {
+        let inner = self.term_width.saturating_sub(4);
+        let desc_indent = "      ";
+        let desc_w = inner.saturating_sub(desc_indent.len()).max(20);
+        let mut lines = Vec::new();
+
+        for (i, h) in hits.iter().enumerate() {
+            let num = self.brand(&format!("[{:>2}]", i + 1));
+            let (status_raw, status_styled) = if h.installed && h.enabled {
+                let s = format!("● ON · {}", h.source_label);
+                (s.clone(), self.agy(&s))
+            } else if h.installed {
+                let s = format!("○ OFF · {}", h.source_label);
+                (s.clone(), self.dim(&s))
+            } else if h.valid {
+                let s = format!("↓ import · {}", h.source_label);
+                (s.clone(), self.codex(&s))
+            } else if h.size_bytes > MAX_SKILL_BYTES as u64 {
+                let s = format!("! >12KB · {}", h.source_label);
+                (s.clone(), self.amber(&s))
+            } else {
+                let s = format!("! skip · {}", h.source_label);
+                (s.clone(), self.amber(&s))
+            };
+
+            let left_plain = format!("  [{:>2}] {}", i + 1, h.id);
+            let gap = inner.saturating_sub(visible_len(&left_plain) + visible_len(&status_raw) + 1);
+            if gap >= 2 {
+                lines.push(format!(
+                    "  {num} {}{}{status_styled}",
+                    self.bold(&h.id),
+                    " ".repeat(gap)
+                ));
+            } else {
+                lines.push(format!("  {num} {}", self.bold(&h.id)));
+                lines.push(format!("{desc_indent}{status_styled}"));
+            }
+
+            let wrapped = wrap_words(&h.description, desc_w);
+            for w in wrapped.into_iter().take(2) {
+                lines.push(format!("{desc_indent}{}", self.muted(&w)));
+            }
+            if i + 1 < hits.len() {
+                lines.push(String::new());
+            }
+        }
+
+        lines.push(self.rgb(RGB_BORDER, &"─".repeat(inner), false));
+        for f in wrap_words(footer, inner) {
+            lines.push(self.dim(&f));
+        }
+        self.render_box(Some(title), &lines, inner, RGB_BORDER);
+    }
+
+    /// Calm, high-readability 2-line card for online `skills.sh` search results.
+    pub fn online_skills_card(&self, title: &str, hits: &[OnlineSkillHit], footer: &str) {
+        let inner = self.term_width.saturating_sub(4);
+        let sub_indent = "      ";
+        let mut lines = Vec::new();
+
+        for (i, h) in hits.iter().enumerate() {
+            let num = self.brand(&format!("[{:>2}]", i + 1));
+            let inst_raw = h
+                .installs
+                .map(|n| format!("{} installs", format_install_count(n)))
+                .unwrap_or_else(|| "registry".to_string());
+            let left_len = 6 + h.name.chars().count();
+            let gap = inner.saturating_sub(left_len + inst_raw.chars().count() + 1);
+            if gap >= 2 {
+                lines.push(format!(
+                    "  {num} {}{}{}",
+                    self.bold(&h.name),
+                    " ".repeat(gap),
+                    self.agy(&inst_raw)
+                ));
+            } else {
+                lines.push(format!("  {num} {}", self.bold(&h.name)));
+                lines.push(format!("{sub_indent}{}", self.agy(&inst_raw)));
+            }
+            lines.push(format!(
+                "{sub_indent}{}",
+                self.dim(&truncate_chars(
+                    &h.id,
+                    inner.saturating_sub(sub_indent.len())
+                ))
+            ));
+            if i + 1 < hits.len() {
+                lines.push(String::new());
+            }
+        }
+
+        lines.push(self.rgb(RGB_BORDER, &"─".repeat(inner), false));
+        for f in wrap_words(footer, inner) {
+            lines.push(self.dim(&f));
+        }
         self.render_box(Some(title), &lines, inner, RGB_BORDER);
     }
 
@@ -955,21 +1181,60 @@ impl Ui {
         elapsed_secs: f64,
         tokens: Option<u64>,
     ) -> String {
+        self.subagent_tree_row_with_skill(
+            is_last,
+            idx,
+            name,
+            role,
+            None,
+            state,
+            frame_idx,
+            elapsed_secs,
+            tokens,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn subagent_tree_row_with_skill(
+        &self,
+        is_last: bool,
+        idx: usize,
+        name: &str,
+        role: &str,
+        assigned_skill: Option<&str>,
+        state: SubagentVisualState,
+        frame_idx: usize,
+        elapsed_secs: f64,
+        tokens: Option<u64>,
+    ) -> String {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let branch = self.border(if is_last { "└─" } else { "├─" });
         let id = format!("[SA-{idx}]");
-        let name_w = 24;
-        let role_w = 22;
+        let name_w = if self.layout_tier() == LayoutTier::Compact {
+            16
+        } else {
+            24
+        };
+        let role_w = if self.layout_tier() == LayoutTier::Compact {
+            14
+        } else {
+            22
+        };
         let name_pad = format!("{:<name_w$}", truncate_chars(name, name_w));
         let role_pad = format!("{:<role_w$}", truncate_chars(role, role_w));
         let tok_note = tokens
             .filter(|&t| t > 0)
             .map(|t| format!(" · {t} tok"))
             .unwrap_or_default();
+        let skill_badge = assigned_skill
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("  {}", self.codex(&format!("skill:{s}"))))
+            .unwrap_or_default();
 
         match state {
             SubagentVisualState::Queued => format!(
-                "  {branch} {} {} {} {} {}",
+                "  {branch} {} {} {} {} {}{skill_badge}",
                 self.muted("◌"),
                 self.muted(&id),
                 self.muted(&name_pad),
@@ -979,7 +1244,7 @@ impl Ui {
             SubagentVisualState::Running => {
                 let spin = self.agy(FRAMES[frame_idx % FRAMES.len()]);
                 format!(
-                    "  {branch} {spin} {} {} {} {}",
+                    "  {branch} {spin} {} {} {} {}{skill_badge}",
                     self.agy(&id),
                     self.fg(&name_pad),
                     self.muted(&role_pad),
@@ -987,7 +1252,7 @@ impl Ui {
                 )
             }
             SubagentVisualState::DoneOk => format!(
-                "  {branch} {} {} {} {} {}",
+                "  {branch} {} {} {} {} {}{skill_badge}",
                 self.agy("✓"),
                 self.agy(&id),
                 self.bold(&name_pad),
@@ -995,7 +1260,7 @@ impl Ui {
                 self.agy(&format!("done · {elapsed_secs:.1}s{tok_note}"))
             ),
             SubagentVisualState::Timeout => format!(
-                "  {branch} {} {} {} {} {}",
+                "  {branch} {} {} {} {} {}{skill_badge}",
                 self.amber("⏱"),
                 self.amber(&id),
                 self.fg(&name_pad),
@@ -1003,7 +1268,7 @@ impl Ui {
                 self.amber(&format!("timeout · {elapsed_secs:.1}s"))
             ),
             SubagentVisualState::Failed => format!(
-                "  {branch} {} {} {} {} {}",
+                "  {branch} {} {} {} {} {}{skill_badge}",
                 self.red("✕"),
                 self.red(&id),
                 self.fg(&name_pad),
@@ -1365,13 +1630,15 @@ impl Ui {
     }
 
     fn render_box(&self, title: Option<&str>, lines: &[String], inner: usize, rgb: (u8, u8, u8)) {
+        let title_rgb = if rgb == RGB_BORDER { RGB_WHITE } else { rgb };
         let top = match title {
-            Some(t) => {
-                let pad = inner.saturating_sub(visible_len(t) + 1);
+            Some(raw_t) => {
+                let t = truncate_chars(raw_t, inner.saturating_sub(2));
+                let pad = inner.saturating_sub(visible_len(&t) + 1);
                 format!(
                     "{} {} {}{}",
                     self.rgb(rgb, "╭─", false),
-                    self.rgb(rgb, t, true),
+                    self.rgb(title_rgb, &t, true),
                     self.rgb(rgb, &"─".repeat(pad), false),
                     self.rgb(rgb, "╮", false)
                 )
@@ -1401,12 +1668,114 @@ impl Ui {
     }
 }
 
+/// Instant RAII startup boot spinner for `qtr` launch (renders immediately on TTY,
+/// no-op on non-TTY pipes/tests, erases cleanly on `finish()` or `Drop`).
+pub struct StartupSpinner {
+    stop: Arc<AtomicBool>,
+    stage: Arc<Mutex<String>>,
+    handle: Option<JoinHandle<()>>,
+    active: bool,
+}
+
+impl StartupSpinner {
+    pub fn start(ui: Ui, initial_stage: &str) -> Self {
+        let is_tty = io::stdout().is_terminal() && io::stdin().is_terminal();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stage = Arc::new(Mutex::new(initial_stage.to_string()));
+        if !is_tty {
+            return Self {
+                stop,
+                stage,
+                handle: None,
+                active: false,
+            };
+        }
+
+        let stop_bg = Arc::clone(&stop);
+        let stage_bg = Arc::clone(&stage);
+        let handle = thread::spawn(move || {
+            const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let t0 = Instant::now();
+            let mut idx = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let frame = FRAMES[idx % FRAMES.len()];
+                let msg = stage_bg
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| "loading…".to_string());
+                let elapsed = t0.elapsed().as_secs_f64();
+                let max_msg = ui.term_width.saturating_sub(28).max(16);
+                let line = format!(
+                    "\r\x1b[2K  {} {} {}  {}  {}",
+                    ui.brand(frame),
+                    ui.brand_wordmark(),
+                    ui.white("QTR"),
+                    ui.muted(&truncate_chars(&msg, max_msg)),
+                    ui.dim(&format!("{elapsed:.1}s"))
+                );
+                let mut out = io::stdout();
+                let _ = out.write_all(line.as_bytes());
+                let _ = out.flush();
+                idx = idx.wrapping_add(1);
+                thread::sleep(Duration::from_millis(80));
+            }
+        });
+
+        Self {
+            stop,
+            stage,
+            handle: Some(handle),
+            active: true,
+        }
+    }
+
+    pub fn set_stage(&self, next_stage: &str) {
+        if let Ok(mut g) = self.stage.lock() {
+            *g = next_stage.to_string();
+        }
+    }
+
+    pub fn finish(mut self) {
+        self.clear_internal();
+    }
+
+    fn clear_internal(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\r\x1b[2K");
+        let _ = out.flush();
+        self.active = false;
+    }
+}
+
+impl Drop for StartupSpinner {
+    fn drop(&mut self) {
+        self.clear_internal();
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Tone {
     Ok,
     Info,
     Warn,
     Err,
+}
+
+fn format_install_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
 }
 
 pub fn short_sha(sha: &str) -> &str {
@@ -1486,10 +1855,54 @@ pub fn visible_len(s: &str) -> usize {
 
 fn pad_visible(s: &str, target: usize) -> String {
     let vlen = visible_len(s);
-    if vlen >= target {
+    if vlen == target {
         return s.to_string();
     }
-    format!("{s}{}", " ".repeat(target - vlen))
+    if vlen < target {
+        return format!("{s}{}", " ".repeat(target - vlen));
+    }
+    truncate_visible_ansi(s, target)
+}
+
+/// Truncates a string that may contain ANSI CSI escapes to exact `target` visible columns,
+/// appending `…` and resetting ANSI style cleanly so box borders never drift on narrow panes.
+fn truncate_visible_ansi(s: &str, target: usize) -> String {
+    if target == 0 {
+        return String::new();
+    }
+    let keep = target.saturating_sub(1);
+    let mut out = String::with_capacity(s.len());
+    let mut seen_ansi = false;
+    let mut vis = 0usize;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            seen_ansi = true;
+            out.push(c);
+            if let Some(next) = chars.next() {
+                out.push(next);
+                if next == '[' {
+                    for esc in chars.by_ref() {
+                        out.push(esc);
+                        if ('@'..='~').contains(&esc) {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if vis >= keep {
+            break;
+        }
+        out.push(c);
+        vis += 1;
+    }
+    out.push('…');
+    if seen_ansi {
+        out.push_str("\x1b[0m");
+    }
+    out
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -1550,5 +1963,39 @@ mod tests {
                 "X circuit row width mismatch: '{row}'"
             );
         }
+    }
+
+    #[test]
+    fn responsive_width_clamps_min_and_max_with_three_tiers() {
+        assert_eq!(clamp_term_width(30), MIN_UI_WIDTH);
+        assert_eq!(clamp_term_width(64), 64);
+        assert_eq!(clamp_term_width(92), 92);
+        assert_eq!(clamp_term_width(220), MAX_UI_WIDTH);
+
+        let compact = Ui {
+            color: false,
+            term_width: clamp_term_width(58),
+        };
+        let standard = Ui {
+            color: false,
+            term_width: clamp_term_width(94),
+        };
+        let wide = Ui {
+            color: false,
+            term_width: clamp_term_width(200),
+        };
+        assert_eq!(compact.layout_tier(), LayoutTier::Compact);
+        assert_eq!(standard.layout_tier(), LayoutTier::Standard);
+        assert_eq!(wide.layout_tier(), LayoutTier::Wide);
+        assert_eq!(wide.term_width, MAX_UI_WIDTH);
+    }
+
+    #[test]
+    fn pad_visible_truncates_long_ansi_strings_cleanly_to_exact_column_width() {
+        let styled = "\x1b[1;38;2;239;35;41mQT LabX Relay Very Long Unbounded Text Line\x1b[0m";
+        let truncated = pad_visible(styled, 16);
+        assert_eq!(visible_len(&truncated), 16);
+        assert!(truncated.contains('…'));
+        assert!(truncated.ends_with("\x1b[0m"));
     }
 }

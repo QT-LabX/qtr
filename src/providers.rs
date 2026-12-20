@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use crate::config::{DevProvider, LeadProvider};
 use crate::error::{RunnerError, StopKind};
-use crate::process::{ExtractedTokens, probe_cli_version};
+use crate::process::{CliProbe, ExtractedTokens, probe_cli_version};
 use crate::sanitize::sanitize_and_truncate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,9 +75,20 @@ pub struct DetectedCli {
     pub bin: String,
     pub available: bool,
     pub version: Option<String>,
+    pub detail: Option<String>,
 }
 
-/// Scans installed AI CLIs (`agy`, `codex`, `claude`, `gemini`) via read-only `--version` probes.
+impl DetectedCli {
+    pub fn to_cli_probe(&self) -> CliProbe {
+        CliProbe {
+            available: self.available,
+            version: self.version.clone(),
+            detail: self.detail.clone(),
+        }
+    }
+}
+
+/// Scans installed AI CLIs (`agy`, `codex`, `claude`, `gemini`) in parallel via read-only `--version` probes.
 /// Never invokes model inference or mutates state.
 pub fn discover_installed_clis(
     codex_bin: &str,
@@ -91,18 +102,24 @@ pub fn discover_installed_clis(
         (CliKind::Claude, claude_bin),
         (CliKind::Gemini, gemini_bin),
     ];
-    targets
-        .into_iter()
-        .map(|(kind, bin)| {
-            let probe = probe_cli_version(bin);
-            DetectedCli {
-                kind,
-                bin: bin.to_string(),
-                available: probe.available,
-                version: probe.version,
-            }
-        })
-        .collect()
+    std::thread::scope(|s| {
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|(kind, bin)| {
+                s.spawn(move || {
+                    let probe = probe_cli_version(bin);
+                    DetectedCli {
+                        kind,
+                        bin: bin.to_string(),
+                        available: probe.available,
+                        version: probe.version,
+                        detail: probe.detail,
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 /// Builds strict read-only plan-mode argv for Claude Code (`claude`).

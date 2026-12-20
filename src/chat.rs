@@ -19,6 +19,9 @@ use crate::schemas::{
     parse_codex_chat_turn, parse_codex_debate_step, parse_codex_permission_decision,
     write_schema_files,
 };
+use crate::skills::{
+    SkillPack, SkillRoutingMode, format_skill_catalog_for_lead, format_subagent_skill_section,
+};
 use crate::state::make_run_id;
 use crate::ui::{SubagentVisualState, Tone, Ui};
 
@@ -41,6 +44,7 @@ pub struct SubagentOutcome {
     pub index: usize,
     pub name: String,
     pub role: String,
+    pub assigned_skill: Option<String>,
     pub ok: bool,
     pub elapsed_secs: f64,
     pub reply: String,
@@ -48,6 +52,15 @@ pub struct SubagentOutcome {
     pub total_tokens: Option<u64>,
     pub thinking_tokens: Option<u64>,
     pub conversation_id: Option<String>,
+}
+
+struct SubagentTask {
+    index: usize,
+    name: String,
+    role: String,
+    assigned_skill: Option<String>,
+    prompt: String,
+    conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +104,10 @@ pub fn run_lead_chat_turn(
     lead: &LeadEngine,
     memory: &RepoMemory,
     user_message: &str,
-    skill_section: Option<&str>,
+    enabled_skills: &[SkillPack],
+    pinned_skill: Option<&SkillPack>,
+    skill_mode: SkillRoutingMode,
+    verify_snapshot: Option<&str>,
     services_section: &str,
     access: SessionAccess,
     ui: Ui,
@@ -107,13 +123,15 @@ pub fn run_lead_chat_turn(
     let last_msg_path = state_dir.join(format!("lead-chat-{run_id}.last.json"));
     let lead_name = lead.backend.display_name();
 
+    let catalog = format_skill_catalog_for_lead(enabled_skills, pinned_skill, skill_mode);
     let prompt = build_chat_prompt(
         lead_name,
         worktree,
         branch,
         memory,
         user_message,
-        skill_section,
+        &catalog,
+        verify_snapshot,
         services_section,
         access,
     );
@@ -214,19 +232,50 @@ fn subagent_access_rules(access: SessionAccess) -> &'static str {
     }
 }
 
-/// Spawns bounded AGY sub-agents (`--sandbox` ALWAYS enforced) using a worker pool.
+/// Resolves strictly 0 or 1 enabled skill for a sub-agent brief (never leaks disabled skills).
+fn resolve_brief_skill<'a>(
+    brief: &SubagentBrief,
+    enabled_skills: &'a [SkillPack],
+    pinned_skill: Option<&'a SkillPack>,
+    skill_mode: SkillRoutingMode,
+) -> Option<&'a SkillPack> {
+    match skill_mode {
+        SkillRoutingMode::Manual => pinned_skill,
+        SkillRoutingMode::Auto => {
+            if let Some(ref raw_id) = brief.skill {
+                let id = raw_id.trim();
+                if !id.is_empty()
+                    && let Some(found) = enabled_skills
+                        .iter()
+                        .find(|s| s.id.eq_ignore_ascii_case(id))
+                {
+                    return Some(found);
+                }
+            }
+            // If owner explicitly pinned a skill in auto mode and Lead didn't specify one, apply it.
+            pinned_skill
+        }
+    }
+}
+
+/// Spawns bounded AGY sub-agents (`--sandbox` ALWAYS enforced) using progressive per-sub-agent skill injection.
 #[allow(clippy::too_many_arguments)]
 pub fn run_parallel_agy_discussion(
     worktree: &Path,
     agy_cfg: &AgyConfig,
     briefs: &[SubagentBrief],
-    skill_section: Option<&str>,
+    enabled_skills: &[SkillPack],
+    pinned_skill: Option<&SkillPack>,
+    skill_mode: SkillRoutingMode,
+    verify_snapshot: Option<&str>,
     access: SessionAccess,
     timeout_secs: u64,
     max_parallel: usize,
     ui: Ui,
 ) -> Vec<SubagentOutcome> {
-    let skill_note = skill_section.unwrap_or("");
+    let verify_note = verify_snapshot
+        .map(|v| format!("\n\n{v}"))
+        .unwrap_or_default();
     let rules = subagent_access_rules(access);
     let role_prefix = match access {
         SessionAccess::ReadOnly => "read-only sub-agent",
@@ -234,11 +283,15 @@ pub fn run_parallel_agy_discussion(
         SessionAccess::Auto => "sandboxed auto-enabled sub-agent",
         SessionAccess::Full => "Lead-delegated sandboxed sub-agent",
     };
-    let tasks: Vec<(usize, String, String, String, Option<String>)> = briefs
+    let tasks: Vec<SubagentTask> = briefs
         .iter()
         .take(MAX_SUBAGENTS)
         .enumerate()
         .map(|(i, b)| {
+            let assigned = resolve_brief_skill(b, enabled_skills, pinned_skill, skill_mode);
+            let skill_note = assigned
+                .map(|sk| format_subagent_skill_section(sk, b.skill_note.as_deref()))
+                .unwrap_or_default();
             let prompt = format!(
                 "You are a {role_prefix} in a multi-round technical collaboration coordinated by QT LabX Relay (qtr).\n\
 Your name: {}\n\
@@ -247,13 +300,20 @@ IMPORTANT RULES:\n\
 {rules}\n\
 - Never use Sinhala Unicode script (U+0D80-U+0DFF); use plain English or Singlish (Latin letters).\n\
 - Separate known facts/context from unverified assumptions.\n\
-- Keep your reply focused strictly on your assigned lane, concise (<= 250 words), with crisp bullet points.{skill_note}\n\n\
+- Keep your reply focused strictly on your assigned lane, concise (<= 250 words), with crisp bullet points.{skill_note}{verify_note}\n\n\
 Task:\n{}",
                 sanitize_and_truncate(&b.name, 48),
                 sanitize_and_truncate(&b.role, 80),
                 sanitize_and_truncate(&b.task, 1800)
             );
-            (i + 1, b.name.clone(), b.role.clone(), prompt, None)
+            SubagentTask {
+                index: i + 1,
+                name: b.name.clone(),
+                role: b.role.clone(),
+                assigned_skill: assigned.map(|s| s.id.clone()),
+                prompt,
+                conversation_id: None,
+            }
         })
         .collect();
 
@@ -269,7 +329,7 @@ Task:\n{}",
 }
 
 /// Resumes specific AGY sub-agents in parallel for follow-up debate rounds via `--conversation <id>`.
-/// Falls back cleanly to a self-contained prompt containing the prior reply if no `conversation_id` was captured.
+/// Does NOT resend the assigned skill body on resume (already inside sub-agent context — saves tokens!).
 #[allow(clippy::too_many_arguments)]
 pub fn run_parallel_agy_followups(
     worktree: &Path,
@@ -310,13 +370,14 @@ Lead follow-up:\n{}",
                 sanitize_and_truncate(&fu.message, 1800)
             )
         };
-        tasks.push((
-            prev.index,
-            prev.name.clone(),
-            prev.role.clone(),
+        tasks.push(SubagentTask {
+            index: prev.index,
+            name: prev.name.clone(),
+            role: prev.role.clone(),
+            assigned_skill: prev.assigned_skill.clone(),
             prompt,
-            prev.conversation_id.clone(),
-        ));
+            conversation_id: prev.conversation_id.clone(),
+        });
     }
 
     run_parallel_agy_tasks(
@@ -333,7 +394,7 @@ Lead follow-up:\n{}",
 fn run_parallel_agy_tasks(
     worktree: &Path,
     agy_cfg: &AgyConfig,
-    tasks: Vec<(usize, String, String, String, Option<String>)>,
+    tasks: Vec<SubagentTask>,
     access: SessionAccess,
     timeout_secs: u64,
     max_parallel: usize,
@@ -382,7 +443,7 @@ fn run_parallel_agy_tasks(
                 if slot_idx >= tasks_ref.len() {
                     break;
                 }
-                let (_, _, _, ref prompt, ref conv_id) = tasks_ref[slot_idx];
+                let task = &tasks_ref[slot_idx];
                 if let Ok(mut g) = slots_ref[slot_idx].lock() {
                     g.status = SlotStatus::Running;
                     g.started_at = Some(Instant::now());
@@ -390,9 +451,9 @@ fn run_parallel_agy_tasks(
                 let (elapsed, env) = invoke_agy_subagent(
                     &worktree,
                     &agy_cfg,
-                    prompt,
+                    &task.prompt,
                     access.agy_subagent_mode(),
-                    conv_id.as_deref(),
+                    task.conversation_id.as_deref(),
                     timeout_secs,
                 );
                 let timed_out =
@@ -406,7 +467,8 @@ fn run_parallel_agy_tasks(
                     g.denied_actions = env.denied_actions;
                     g.total_tokens = env.total_tokens;
                     g.thinking_tokens = env.thinking_tokens;
-                    g.conversation_id = env.conversation_id.or_else(|| conv_id.clone());
+                    g.conversation_id =
+                        env.conversation_id.or_else(|| task.conversation_id.clone());
                 }
             }
         });
@@ -430,7 +492,7 @@ fn run_parallel_agy_tasks(
                 0.0
             )
         );
-        for (i, (sa_idx, name, role, _, _)) in tasks_arc.iter().enumerate() {
+        for (i, t) in tasks_arc.iter().enumerate() {
             let state = if i < workers {
                 SubagentVisualState::Running
             } else {
@@ -438,11 +500,12 @@ fn run_parallel_agy_tasks(
             };
             println!(
                 "{}",
-                ui.subagent_tree_row_state(
+                ui.subagent_tree_row_with_skill(
                     i + 1 == count,
-                    *sa_idx,
-                    name,
-                    role,
+                    t.index,
+                    &t.name,
+                    &t.role,
+                    t.assigned_skill.as_deref(),
                     state,
                     0,
                     0.0,
@@ -462,7 +525,7 @@ fn run_parallel_agy_tasks(
             let mut fail_n = 0usize;
             let mut rows = Vec::with_capacity(count);
 
-            for (i, (sa_idx, name, role, _, _)) in tasks_arc.iter().enumerate() {
+            for (i, t) in tasks_arc.iter().enumerate() {
                 let (vis, el, tok) = slots[i]
                     .lock()
                     .map(|g| match g.status {
@@ -494,11 +557,12 @@ fn run_parallel_agy_tasks(
                         }
                     })
                     .unwrap_or((SubagentVisualState::Failed, 0.0, None));
-                rows.push(ui.subagent_tree_row_state(
+                rows.push(ui.subagent_tree_row_with_skill(
                     i + 1 == count,
-                    *sa_idx,
-                    name,
-                    role,
+                    t.index,
+                    &t.name,
+                    &t.role,
+                    t.assigned_skill.as_deref(),
                     vis,
                     frame,
                     el,
@@ -536,7 +600,7 @@ fn run_parallel_agy_tasks(
     let mut outcomes = Vec::with_capacity(count);
     let mut timeout_count = 0usize;
     let mut fail_count = 0usize;
-    for (i, (sa_idx, name, role, _, _)) in tasks_arc.iter().enumerate() {
+    for (i, t) in tasks_arc.iter().enumerate() {
         let (
             ok,
             timed_out,
@@ -585,11 +649,12 @@ fn run_parallel_agy_tasks(
             };
             println!(
                 "{}",
-                ui.subagent_tree_row_state(
+                ui.subagent_tree_row_with_skill(
                     i + 1 == count,
-                    *sa_idx,
-                    name,
-                    role,
+                    t.index,
+                    &t.name,
+                    &t.role,
+                    t.assigned_skill.as_deref(),
                     st,
                     0,
                     elapsed_secs,
@@ -598,12 +663,13 @@ fn run_parallel_agy_tasks(
             );
         }
         if ok || !timed_out {
-            ui.subagent_reply_lines(i + 1 == count, *sa_idx, name, &reply);
+            ui.subagent_reply_lines(i + 1 == count, t.index, &t.name, &reply);
         }
         outcomes.push(SubagentOutcome {
-            index: *sa_idx,
-            name: name.clone(),
-            role: role.clone(),
+            index: t.index,
+            name: t.name.clone(),
+            role: t.role.clone(),
+            assigned_skill: t.assigned_skill.clone(),
             ok,
             elapsed_secs,
             reply,
@@ -837,6 +903,7 @@ pub fn retry_single_agy_subagent(
         index: prev.index,
         name: prev.name.clone(),
         role: prev.role.clone(),
+        assigned_skill: prev.assigned_skill.clone(),
         ok: env.ok,
         elapsed_secs: elapsed,
         reply: env.reply,
@@ -1038,7 +1105,8 @@ fn build_chat_prompt(
     branch: &str,
     memory: &RepoMemory,
     user_message: &str,
-    skill_section: Option<&str>,
+    skill_catalog: &str,
+    verify_snapshot: Option<&str>,
     services_section: &str,
     access: SessionAccess,
 ) -> String {
@@ -1051,7 +1119,9 @@ fn build_chat_prompt(
         )
     };
     let owner_msg = sanitize_and_truncate(user_message, 1200);
-    let skill_note = skill_section.unwrap_or("");
+    let verify_note = verify_snapshot
+        .map(|v| format!("\n\n{v}"))
+        .unwrap_or_default();
     let subagent_cap_note = match access {
         SessionAccess::ReadOnly => {
             "Sub-agent Session Access: READ-ONLY (`--mode plan --sandbox`). Sub-agents CANNOT edit files or run shell commands. Tell the owner they can run `/access edit` or `/access auto` if they want sub-agents to create/edit files or run local tests."
@@ -1071,16 +1141,17 @@ fn build_chat_prompt(
         "You are {lead_name}, the read-only technical lead inside QT LabX Relay (`qtr`).\n\
 Repository: {} (branch: {branch})\n\
 {subagent_cap_note}\n\
-{services_section}\n\
-CRITICAL TOOL RULE: You are a pure coordinator router with NO Bash/shell access. Do NOT invoke Bash, terminal, command, or file-editing tools (no `ls`, `find`, `grep`, `git`, or test commands). Reply immediately with strict JSON.\n\
-LANGUAGE RULE: Never use Sinhala Unicode script (U+0D80-U+0DFF). When replying in Sinhala, ALWAYS write Singlish using plain English/Latin letters (e.g. \"hari, api meka balamu\"), or English if the owner wrote English.\n\
-MEMORY RULE: If Persistent Repo Memory below contains prior turns, audits, or decisions from earlier sessions on this repository, use them directly when answering recall questions instead of claiming you have no history.\n\
-Choose exactly one `action` in strict JSON (always include `service_names`, use `[]` when not starting/stopping services):\n\
-- \"reply\": normal conversation or clarifying Q&A (rounds=null, subagents=[], service_names=[]).\n\
-- \"discuss_with_agy\": when the owner wants you to discuss, review, audit, debate, or (when Session Access is edit/auto) create reports / apply scoped fixes with AGY sub-agents. Return 1 to {MAX_SUBAGENTS} focused `subagents` briefs (each with short slug `name`, `role`, and clear `task`). Set `rounds` between 1 and 5, service_names=[].\n\
-- \"build_plan\": when the owner asks to start coding/building a formal multi-milestone roadmap after discussion (rounds=null, subagents=[], service_names=[]).\n\
-- \"start_service\": when the owner asks to run/start a local web app, frontend, backend, or dev server! Put exact detected service name(s) in `service_names` (e.g. `[\"frontend\"]` or `[\"backend\", \"frontend\"]` or `[\"dev\"]`). QTR will ask owner confirmation, launch in a background process group without blocking chat, check startup health/URL, and capture logs! (rounds=null, subagents=[]).\n\
-- \"stop_service\": when the owner asks to stop/close running background dev server(s) (e.g. `service_names: [\"all\"]` or `[\"frontend\"]`). QTR cleanly terminates the process group(s). (rounds=null, subagents=[]).{skill_note}\n\n\
+{services_section}
+{skill_catalog}{verify_note}
+CRITICAL TOOL RULE: You are a pure coordinator router with NO Bash/shell access. Do NOT invoke Bash, terminal, command, or file-editing tools (no `ls`, `find`, `grep`, `git`, or test commands). Reply immediately with strict JSON.
+LANGUAGE RULE: Never use Sinhala Unicode script (U+0D80-U+0DFF). When replying in Sinhala, ALWAYS write Singlish using plain English/Latin letters (e.g. \"hari, api meka balamu\"), or English if the owner wrote English.
+MEMORY RULE: If Persistent Repo Memory below contains prior turns, audits, or decisions from earlier sessions on this repository, use them directly when answering recall questions instead of claiming you have no history.
+Choose exactly one `action` in strict JSON (always include `service_names`, use `[]` when not starting/stopping services):
+- \"reply\": normal conversation or clarifying Q&A (rounds=null, subagents=[], service_names=[]).
+- \"discuss_with_agy\": when the owner wants you to discuss, review, audit, debate, or (when Session Access is edit/auto/full) create reports / apply scoped fixes with AGY sub-agents. Return 1 to {MAX_SUBAGENTS} focused `subagents` briefs (each with short slug `name`, `role`, `task`, optional `skill` ID from the enabled Skill Routing list above or `null`, and optional concise `skill_note` explaining HOW that agent should apply the skill or `null`). Set `rounds` between 1 and 5, service_names=[].
+- \"build_plan\": when the owner asks to start coding/building a formal multi-milestone roadmap after discussion (rounds=null, subagents=[], service_names=[]).
+- \"start_service\": when the owner asks to run/start a local web app, frontend, backend, or dev server! Put exact detected service name(s) in `service_names` (e.g. `[\"frontend\"]` or `[\"backend\", \"frontend\"]` or `[\"dev\"]`). QTR will ask owner confirmation (or auto-approve in `full` mode), launch in a background process group without blocking chat, check startup health/URL, and capture logs! (rounds=null, subagents=[]).
+- \"stop_service\": when the owner asks to stop/close running background dev server(s) (e.g. `service_names: [\"all\"]` or `[\"frontend\"]`). QTR cleanly terminates the process group(s). (rounds=null, subagents=[]).\n\n\
 {memory_section}\nCurrent Owner message:\nOwner: {owner_msg}\n",
         worktree.display()
     )

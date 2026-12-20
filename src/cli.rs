@@ -300,7 +300,7 @@ impl CliArgs {
 
     pub fn usage() -> &'static str {
         "\
-QTR v0.3.0 · Built by QT LabX (qtlabx-relay)
+QTR v0.4.0 · Built by QT LabX (qtlabx-relay)
 Multi-Engine AI Coordinator — Dual (Codex + AGY) & AGY-Solo
 
 USAGE:

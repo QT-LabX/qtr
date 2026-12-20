@@ -2,6 +2,20 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.4.0] — 2026-12-20
+
+### Added
+- **Skill Hub & Progressive Per-Sub-Agent Skill Routing (`src/skills.rs`, `src/chat.rs`, `src/shell.rs`):**
+  - Standard Agent Skills `SKILL.md` support (`name:` + folded `>`/`|` `description:`).
+  - Interactive `/skills` ON/OFF checklist & routing mode (`auto` | `manual`), saved in `preferences.toml`.
+  - Lead receives only a compact enabled-only micro-catalog and assigns 0–1 skill (`skill` + `skill_note`) per sub-agent; full bodies never resend on `--conversation` follow-ups; tree rows display `skill:<id>` badges.
+  - `/skill search <q>` (local), `/skill search --online <q>` (live `skills.sh/api/search` HTTPS), `/skill import [id]` (`~/.agents/skills` & `~/.gemini/config/skills`), `/skill install <path|https|owner/repo/skill>`, `/skill show`, `/skill new`, `/skill remove`, and `/skill enable|disable`.
+- **Responsive Min/Max Terminal Engine & Instant Boot Spinner (`src/ui.rs`, `src/providers.rs`):**
+  - 3-tier responsive layout (`MIN_UI_WIDTH = 52`, `MAX_UI_WIDTH = 108`) with live `TIOCGWINSZ` resize refresh and ANSI-aware truncation.
+  - Instant `0.0s` startup boot spinner with parallel CLI `--version` + `agy models` probes.
+- **Readable Calm High-Contrast Cards (`src/ui.rs`):**
+  - Crisp white card titles, lifted slate borders (`#5C5C66`), zero-truncation 2-line skill search & online cards, `! >12KB` sorting for oversized external skills, `<query>` placeholder guard, and QT LabX crimson index IDs.
+
 ## [0.3.0] — 2026-12-20
 
 ### Added

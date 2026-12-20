@@ -65,6 +65,10 @@ pub struct SubagentBrief {
     pub name: String,
     pub role: String,
     pub task: String,
+    #[serde(default)]
+    pub skill: Option<String>,
+    #[serde(default)]
+    pub skill_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,11 +519,13 @@ const CODEX_CHAT_SCHEMA: &str = r#"{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "role", "task"],
+        "required": ["name", "role", "task", "skill", "skill_note"],
         "properties": {
           "name": { "type": "string" },
           "role": { "type": "string" },
-          "task": { "type": "string" }
+          "task": { "type": "string" },
+          "skill": { "type": ["string", "null"] },
+          "skill_note": { "type": ["string", "null"] }
         }
       }
     },

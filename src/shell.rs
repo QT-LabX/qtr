@@ -21,22 +21,29 @@ use crate::git;
 use crate::limits::fetch_agy_models;
 use crate::memory::{MemoryKind, RepoMemory};
 use crate::plan::{resolve_worktree_and_branch, run_init, run_limits, run_plan, run_status};
-use crate::process::{clear_interrupted, probe_cli_version, run_command_bounded};
+use crate::process::{clear_interrupted, run_command_bounded};
 use crate::prompt::{HintContext, LineInput, read_line_with_hints};
-use crate::providers::{DetectedCli, discover_installed_clis};
+use crate::providers::{CliKind, DetectedCli, discover_installed_clis};
 use crate::report::run_report;
 use crate::sanitize::sanitize_failure_snippet;
 use crate::schemas::SubagentBrief;
 use crate::services::{ServiceManager, ServiceState};
-use crate::skills::{SkillPack, discover_skills, find_skill, format_skill_prompt_section};
+use crate::skills::{
+    LocalSkillSearchHit, SkillPack, SkillRoutingMode, SkillSource, discover_external_local_skills,
+    discover_skills, enabled_skills as list_enabled_skills, fetch_https_markdown, find_skill,
+    install_skill_markdown, is_skill_enabled, parse_skill_markdown, remove_skill_file,
+    repo_skills_dir, resolve_github_skill_raw_urls, scaffold_skill_template, search_local_skills,
+    search_online_skills, user_skills_dir,
+};
 use crate::state::find_latest_checkpoint;
-use crate::ui::{AgentRole, Tone, Ui, short_sha};
+use crate::ui::{AgentRole, StartupSpinner, Tone, Ui, short_sha};
 use crate::workflow;
 
 /// Launches the interactive `qtr` session: probes local CLIs on startup, lets the user pick
 /// `dual` (`Codex + AGY`) or `agy-solo` (`AGY-Lead + AGY-Dev`), supports natural multi-turn chat,
 /// multi-round looping discussions, reusable skill packs, and built-in tools.
-pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
+pub fn run_shell(base_args: &CliArgs, mut ui: Ui) -> Result<(), RunnerError> {
+    let boot_spinner = StartupSpinner::start(ui, "initializing workspace & git context…");
     let (worktree, branch, state_dir) = resolve_worktree_and_branch(base_args)?;
 
     // Interactive `qtr` starts LIVE by default (no `--execute` needed).
@@ -51,6 +58,7 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
     let mut fail_fast = base_args.fail_fast || prefs.fail_fast.unwrap_or(false);
     let mut approval_policy = parse_approval_policy(prefs.approval_policy.as_deref());
     let mut session_access = prefs.session_access.unwrap_or(SessionAccess::ReadOnly);
+    let mut skill_mode = SkillRoutingMode::parse_opt(prefs.skill_mode.as_deref());
     let mut default_rounds: u32 = prefs
         .default_rounds
         .unwrap_or(3)
@@ -107,15 +115,50 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
         agy_cfg.effort = e.clone();
     }
 
-    // Immediate local AI CLI availability scan (read-only `--version` only, zero model calls).
-    let codex_probe = probe_cli_version(&codex_cfg.bin);
-    let agy_probe = probe_cli_version(&agy_cfg.bin);
-    let detected_clis = discover_installed_clis(
-        &codex_cfg.bin,
-        &agy_cfg.bin,
-        &claude_cfg.bin,
-        &gemini_cfg.bin,
-    );
+    // Run all local AI CLI `--version` probes AND (on TTY) `agy models` discovery in parallel
+    // while showing an instant startup spinner (zero model inference).
+    boot_spinner.set_stage("probing installed AI CLIs & models…");
+    let want_models = io::stdin().is_terminal();
+    let (detected_clis, discovered_agy_models) = std::thread::scope(|s| {
+        let cli_handle = s.spawn(|| {
+            discover_installed_clis(
+                &codex_cfg.bin,
+                &agy_cfg.bin,
+                &claude_cfg.bin,
+                &gemini_cfg.bin,
+            )
+        });
+        let models_handle = s.spawn(|| {
+            if want_models {
+                fetch_agy_models(&agy_cfg.bin, &worktree, Duration::from_secs(4))
+            } else {
+                Vec::new()
+            }
+        });
+        let clis = cli_handle.join().unwrap_or_default();
+        let models = models_handle.join().unwrap_or_default();
+        (clis, models)
+    });
+    boot_spinner.finish();
+
+    let codex_probe = detected_clis
+        .iter()
+        .find(|c| c.kind == CliKind::Codex)
+        .map(DetectedCli::to_cli_probe)
+        .unwrap_or(crate::process::CliProbe {
+            available: false,
+            version: None,
+            detail: Some("missing".to_string()),
+        });
+    let agy_probe = detected_clis
+        .iter()
+        .find(|c| c.kind == CliKind::Agy)
+        .map(DetectedCli::to_cli_probe)
+        .unwrap_or(crate::process::CliProbe {
+            available: false,
+            version: None,
+            detail: Some("missing".to_string()),
+        });
     let cli_line = format_detected_cli_line(&codex_probe, &agy_probe, &detected_clis);
 
     let mut lead_provider = if let Some(ref lp) = base_args.lead_provider {
@@ -244,13 +287,6 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
             .and_then(|name| find_skill(&worktree, name).ok()),
     };
 
-    // Probe installed AGY models once on real interactive TTYs (read-only metadata, zero inference).
-    let discovered_agy_models = if io::stdin().is_terminal() && agy_probe.available {
-        fetch_agy_models(&agy_cfg.bin, &worktree, Duration::from_secs(4))
-    } else {
-        Vec::new()
-    };
-
     let mode_label = if live {
         "INTERACTIVE · LIVE"
     } else {
@@ -362,6 +398,8 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
     let mut service_mgr = ServiceManager::new(&worktree, &state_dir);
 
     loop {
+        // Dynamically adapt UI width if the user resized their terminal window mid-session.
+        ui.refresh_width();
         let base_pill = engine_pill_label(engine_mode, lead_provider, dev_provider);
         let active_svcs = service_mgr.active_count();
         let mut pill_parts = vec![base_pill];
@@ -936,120 +974,43 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
                     }
                 }
                 "skills" => {
-                    let (skills, warnings) = discover_skills(&worktree);
-                    println!("\n  {}", ui.bold("SKILL PACKS"));
-                    for s in skills {
-                        let active_mark = if active_skill.as_ref().is_some_and(|a| a.id == s.id) {
-                            ui.agy("●")
-                        } else {
-                            ui.muted("○")
-                        };
-                        println!(
-                            "  {active_mark} {:<20} {:<9} {}",
-                            ui.codex(&s.id),
-                            ui.muted(&format!("[{}]", s.source.tag())),
-                            ui.fg(&s.description)
-                        );
-                    }
-                    for w in warnings {
-                        println!("  {} {}", ui.amber("!"), ui.muted(&w));
-                    }
-                    println!(
-                        "\n  {}",
-                        ui.muted(
-                            "Usage: /skill <name>   |   /skill <name> <goal>   |   /skill off"
-                        )
+                    handle_skills_dashboard(
+                        &worktree,
+                        &state_dir,
+                        &mut prefs,
+                        &mut active_skill,
+                        &mut skill_mode,
+                        ui,
                     );
                 }
                 "skill" => {
-                    if arg_rest.is_empty() {
-                        match active_skill {
-                            Some(ref s) => println!(
-                                "  {} {} [{}] — {}",
-                                ui.muted("active skill:"),
-                                ui.codex(&s.id),
-                                s.source.tag(),
-                                s.description
-                            ),
-                            None => println!(
-                                "  {} none (run /skills to list available packs)",
-                                ui.muted("active skill:")
-                            ),
-                        }
-                    } else if matches!(arg_rest, "off" | "none" | "clear") {
-                        active_skill = None;
-                        prefs.active_skill = None;
-                        let _ = prefs.save(&state_dir);
-                        ui.step_rust("SKILL", "detached active skill pack", true);
-                    } else {
-                        let mut sp = arg_rest.splitn(2, char::is_whitespace);
-                        let skill_name = sp.next().unwrap_or("");
-                        let goal_part = sp.next().map(str::trim).unwrap_or("");
-                        match find_skill(&worktree, skill_name) {
-                            Ok(s) => {
-                                ui.step_rust(
-                                    "SKILL",
-                                    &format!("attached '{}' [{}]", s.id, s.source.tag()),
-                                    true,
-                                );
-                                active_skill = Some(s.clone());
-                                prefs.active_skill = Some(s.id.clone());
-                                let _ = prefs.save(&state_dir);
-                                if !goal_part.is_empty() {
-                                    if !live {
-                                        println!(
-                                            "  {} {}",
-                                            ui.amber("DRY RUN"),
-                                            ui.muted(
-                                                "Skill attached. Type /exec on to run it live."
-                                            )
-                                        );
-                                    } else if let Some(lead) = build_session_lead(
-                                        engine_mode,
-                                        lead_provider,
-                                        &codex_cfg,
-                                        &agy_lead_cfg,
-                                        &claude_cfg,
-                                        &gemini_cfg,
-                                    ) {
-                                        let ctx_sec = combine_session_context(
-                                            Some(&s),
-                                            verify_snapshot.as_deref(),
-                                        );
-                                        let briefs = build_skill_briefs(&s, goal_part);
-                                        repo_memory.record_and_save(
-                                            &state_dir,
-                                            "Owner",
-                                            MemoryKind::Chat,
-                                            &format!("/skill {} {goal_part}", s.id),
-                                        );
-                                        run_discussion_flow(
-                                            &worktree,
-                                            &state_dir,
-                                            &lead,
-                                            &agy_cfg,
-                                            goal_part,
-                                            &briefs,
-                                            default_rounds,
-                                            subagent_timeout_secs,
-                                            max_parallel_subagents,
-                                            approval_policy,
-                                            session_access,
-                                            ctx_sec.as_deref(),
-                                            &mut repo_memory,
-                                            ui,
-                                        );
-                                    } else {
-                                        println!(
-                                            "  {} no-codex mode has no Lead engine; use /engine agy-solo or /engine dual.",
-                                            ui.amber("!")
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => println!("  {} {}", ui.red("✕"), e),
-                        }
-                    }
+                    handle_skill_command(
+                        base_args,
+                        &worktree,
+                        &branch,
+                        &state_dir,
+                        engine_mode,
+                        lead_provider,
+                        dev_provider,
+                        &codex_cfg,
+                        &agy_lead_cfg,
+                        &agy_cfg,
+                        &claude_cfg,
+                        &gemini_cfg,
+                        live,
+                        default_rounds,
+                        subagent_timeout_secs,
+                        max_parallel_subagents,
+                        approval_policy,
+                        session_access,
+                        verify_snapshot.as_deref(),
+                        &mut prefs,
+                        &mut active_skill,
+                        &mut skill_mode,
+                        &mut repo_memory,
+                        arg_rest,
+                        ui,
+                    );
                 }
                 "doctor" => {
                     let mut a = session_args(
@@ -1467,10 +1428,7 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
                         } else {
                             topic_owned.as_str()
                         };
-                        let skill_sec = combine_session_context(
-                            active_skill.as_ref(),
-                            verify_snapshot.as_deref(),
-                        );
+                        let pool = list_enabled_skills(&worktree, &prefs.disabled_skills);
                         let briefs = match active_skill {
                             Some(ref s) => build_skill_briefs(s, topic),
                             None => vec![
@@ -1480,11 +1438,15 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
                                     task: format!(
                                         "Briefly share what you can help with today on this topic: {topic}"
                                     ),
+                                    skill: None,
+                                    skill_note: None,
                                 },
                                 SubagentBrief {
                                     name: "skills-guide".to_string(),
                                     role: "AGY skills specialist".to_string(),
                                     task: "List the AGY skills/tools relevant to you and briefly explain how they work in normal plain text.".to_string(),
+                                    skill: None,
+                                    skill_note: None,
                                 },
                             ],
                         };
@@ -1506,7 +1468,10 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
                             max_parallel_subagents,
                             approval_policy,
                             session_access,
-                            skill_sec.as_deref(),
+                            &pool,
+                            active_skill.as_ref(),
+                            skill_mode,
+                            verify_snapshot.as_deref(),
                             &mut repo_memory,
                             ui,
                         );
@@ -1625,8 +1590,7 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
             &gemini_cfg,
         ) {
             let lead_name = lead.backend.display_name();
-            let skill_sec =
-                combine_session_context(active_skill.as_ref(), verify_snapshot.as_deref());
+            let pool = list_enabled_skills(&worktree, &prefs.disabled_skills);
             let services_sec = service_mgr.prompt_section();
             match run_lead_chat_turn(
                 &worktree,
@@ -1635,7 +1599,10 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
                 &lead,
                 &repo_memory,
                 trimmed,
-                skill_sec.as_deref(),
+                &pool,
+                active_skill.as_ref(),
+                skill_mode,
+                verify_snapshot.as_deref(),
                 &services_sec,
                 session_access,
                 ui,
@@ -1707,7 +1674,10 @@ pub fn run_shell(base_args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
                                 max_parallel_subagents,
                                 approval_policy,
                                 session_access,
-                                skill_sec.as_deref(),
+                                &pool,
+                                active_skill.as_ref(),
+                                skill_mode,
+                                verify_snapshot.as_deref(),
                                 &mut repo_memory,
                                 ui,
                             );
@@ -1961,24 +1931,6 @@ fn engine_pill_label(mode: EngineMode, lead: LeadProvider, dev: DevProvider) -> 
     }
 }
 
-fn combine_session_context(
-    active_skill: Option<&SkillPack>,
-    verify_snapshot: Option<&str>,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(s) = active_skill {
-        parts.push(format_skill_prompt_section(s));
-    }
-    if let Some(v) = verify_snapshot {
-        parts.push(format!("\n\n{v}"));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(""))
-    }
-}
-
 /// Executes approved or auto-detected project checks safely via `qtr` argv arrays (no shell
 /// interpolation) and returns a bounded summary that Lead & `/discuss` sub-agents can cite as verified facts.
 fn run_interactive_verify(
@@ -2190,6 +2142,7 @@ fn models_summary(
 }
 
 fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
+    let sk = Some(skill.id.clone());
     match skill.id.as_str() {
         "security-audit" => vec![
             SubagentBrief {
@@ -2198,6 +2151,8 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 task: format!(
                     "Review authentication, authorization, and tenant isolation for: {topic}"
                 ),
+                skill: sk.clone(),
+                skill_note: None,
             },
             SubagentBrief {
                 name: "input-secrets".to_string(),
@@ -2205,6 +2160,8 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 task: format!(
                     "Review injection risks, validation, and secret leakage for: {topic}"
                 ),
+                skill: sk.clone(),
+                skill_note: None,
             },
             SubagentBrief {
                 name: "negative-qa".to_string(),
@@ -2212,6 +2169,8 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 task: format!(
                     "Identify missing negative tests, races, and replay gaps for: {topic}"
                 ),
+                skill: sk,
+                skill_note: None,
             },
         ],
         "release-readiness" => vec![
@@ -2219,11 +2178,15 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 name: "release-prep".to_string(),
                 role: "Release preparation".to_string(),
                 task: format!("Audit artifacts, migrations, entrypoints, and gates for: {topic}"),
+                skill: sk.clone(),
+                skill_note: None,
             },
             SubagentBrief {
                 name: "ops-qa".to_string(),
                 role: "Operational QA".to_string(),
                 task: format!("Audit probes, rollback/DR, monitoring, and blockers for: {topic}"),
+                skill: sk,
+                skill_note: None,
             },
         ],
         _ => vec![
@@ -2231,6 +2194,8 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 name: "specialist-1".to_string(),
                 role: format!("{} analyst", skill.id),
                 task: format!("Analyze core design, edge cases, and concrete actions for: {topic}"),
+                skill: sk.clone(),
+                skill_note: None,
             },
             SubagentBrief {
                 name: "specialist-qa".to_string(),
@@ -2238,6 +2203,8 @@ fn build_skill_briefs(skill: &SkillPack, topic: &str) -> Vec<SubagentBrief> {
                 task: format!(
                     "Challenge assumptions and define verification criteria for: {topic}"
                 ),
+                skill: sk,
+                skill_note: None,
             },
         ],
     }
@@ -2256,7 +2223,10 @@ fn run_discussion_flow(
     max_parallel_subagents: usize,
     approval_policy: ApprovalPolicy,
     session_access: SessionAccess,
-    skill_section: Option<&str>,
+    enabled_skills: &[SkillPack],
+    pinned_skill: Option<&SkillPack>,
+    skill_mode: SkillRoutingMode,
+    verify_snapshot: Option<&str>,
     repo_memory: &mut RepoMemory,
     ui: Ui,
 ) {
@@ -2283,7 +2253,10 @@ fn run_discussion_flow(
         worktree,
         agy_cfg,
         briefs,
-        skill_section,
+        enabled_skills,
+        pinned_skill,
+        skill_mode,
+        verify_snapshot,
         session_access,
         subagent_timeout_secs,
         max_parallel_subagents,
@@ -2344,6 +2317,7 @@ fn run_discussion_flow(
             ),
         );
 
+        let verify_ctx = verify_snapshot.map(|v| format!("\n\n{v}"));
         let step = match run_lead_debate_step(
             worktree,
             state_dir,
@@ -2353,7 +2327,7 @@ fn run_discussion_flow(
             round,
             max_rounds,
             session_access,
-            skill_section,
+            verify_ctx.as_deref(),
             ui,
         ) {
             Ok(s) => s,
@@ -2792,10 +2766,13 @@ fn print_help(ui: Ui) {
             "/dev-effort [lvl]",
             "Set Dev effort: none|low|medium|high|xhigh|max",
         ),
-        ("/skills", "List built-in, user, and repo skill packs"),
         (
-            "/skill <name> [g]",
-            "Attach skill pack (or immediately discuss goal)",
+            "/skills",
+            "Interactive ON/OFF skill checklist & routing mode",
+        ),
+        (
+            "/skill [cmd|name]",
+            "search/import/install/show/enable/disable/mode skills",
         ),
         (
             "/dev [start|stop|logs]",
@@ -2889,7 +2866,7 @@ fn print_help(ui: Ui) {
         "  {} {} {}",
         ui.brand("◆"),
         ui.brand_wordmark(),
-        ui.dim("· QTR v0.3.0 Multi-Engine AI Coordinator")
+        ui.dim("· QTR v0.4.0 Multi-Engine AI Coordinator")
     );
 }
 
@@ -2981,11 +2958,11 @@ fn print_command_guide(raw_cmd: &str, ui: Ui) {
             "/run   |   /run 2",
         )),
         "skill" | "skills" => Some((
-            "/skill",
-            "Lists or attaches a validated YAML-frontmatter Markdown skill pack (`security-audit`, `tdd-feature`, etc.).",
-            "Injects advisory guidance into prompts and saves active skill in `preferences.toml`.",
-            "Never weakens `--sandbox`, `allowed_paths`, or coordinator checks.",
-            "/skills   |   /skill security-audit   |   /skill off",
+            "/skills · /skill",
+            "Manages `SKILL.md` / `.md` skill packs with progressive per-sub-agent routing: Lead sees only enabled 1-line descriptions (~20 tok each) and assigns 0–1 skill per sub-agent.",
+            "ON/OFF toggles & routing mode (`auto` | `manual`) save in `preferences.toml`. `/skill install` & `/skill import` preview and confirm before writing pure Markdown only.",
+            "Disabled skills are hidden from Lead. Remote fetch is HTTPS-only with size cap; scripts are never copied or run; `--sandbox` & `allowed_paths` stay enforced.",
+            "/skills   |   /skill search <q> [--online]   |   /skill import   |   /skill install <src>   |   /skill show <id>   |   /skill disable <id>   |   /skill mode auto|manual",
         )),
         "timeout" | "concurrency" | "rounds" => Some((
             "/timeout · /concurrency · /rounds",
@@ -4620,5 +4597,763 @@ fn stop_services_from_request(
             MemoryKind::Verify,
             &format!("Stopped background service(s): {list}."),
         );
+    }
+}
+
+fn handle_skills_dashboard(
+    worktree: &Path,
+    state_dir: &Path,
+    prefs: &mut EnginePreferences,
+    active_skill: &mut Option<SkillPack>,
+    skill_mode: &mut SkillRoutingMode,
+    ui: Ui,
+) {
+    loop {
+        let (skills, warnings) = discover_skills(worktree);
+        let enabled_count = skills
+            .iter()
+            .filter(|s| is_skill_enabled(&s.id, &prefs.disabled_skills))
+            .count();
+
+        let mut rows: Vec<(String, String, String)> = Vec::new();
+        for (i, s) in skills.iter().enumerate() {
+            let on = is_skill_enabled(&s.id, &prefs.disabled_skills);
+            let pinned = active_skill.as_ref().is_some_and(|a| a.id == s.id);
+            let state_tag = if pinned {
+                "PIN"
+            } else if on {
+                "ON "
+            } else {
+                "OFF"
+            };
+            let label = format!("{state_tag} {} [{}]", s.id, s.source.tag());
+            let desc = format!("{} (~{} tok)", s.description, s.approx_tokens());
+            rows.push(((i + 1).to_string(), label, desc));
+        }
+        let footer = format!(
+            "Mode: {} ({enabled_count}/{} enabled) · Type number=toggle ON/OFF · 'v <n>'=preview · 'm'=auto/manual · Enter=done",
+            skill_mode.as_str(),
+            skills.len()
+        );
+        ui.settings_card("QTR SKILL HUB · PROGRESSIVE ROUTING", &rows, &footer);
+        for w in &warnings {
+            println!("  {} {}", ui.amber("!"), ui.muted(w));
+        }
+        if !io::stdin().is_terminal() {
+            println!(
+                "  {}",
+                ui.muted(
+                    "Commands: /skill search <q> [--online] | /skill import | /skill install <src> | /skill enable|disable <id> | /skill show <id> | /skill mode auto|manual"
+                )
+            );
+            return;
+        }
+        let raw = prompt_raw_choice("Skill Hub [1-N toggle, v <n>=view, m=mode, Enter=done]: ");
+        if raw.is_empty() || matches!(raw.to_ascii_lowercase().as_str(), "q" | "done" | "exit") {
+            break;
+        }
+        if raw.eq_ignore_ascii_case("m") {
+            *skill_mode = match *skill_mode {
+                SkillRoutingMode::Auto => SkillRoutingMode::Manual,
+                SkillRoutingMode::Manual => SkillRoutingMode::Auto,
+            };
+            prefs.skill_mode = Some(skill_mode.as_str().to_string());
+            let _ = prefs.save(state_dir);
+            ui.step_rust(
+                "SKILLS",
+                &format!("routing mode set to '{}'", skill_mode.as_str()),
+                true,
+            );
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')) {
+            if let Ok(idx) = rest.trim().parse::<usize>()
+                && idx >= 1
+                && idx <= skills.len()
+            {
+                print_skill_detail_card(&skills[idx - 1], &prefs.disabled_skills, ui);
+            }
+            continue;
+        }
+        if let Ok(idx) = raw.parse::<usize>()
+            && idx >= 1
+            && idx <= skills.len()
+        {
+            let target = &skills[idx - 1];
+            toggle_skill_enabled(&target.id, prefs, active_skill, state_dir, ui);
+        }
+    }
+}
+
+fn toggle_skill_enabled(
+    id: &str,
+    prefs: &mut EnginePreferences,
+    active_skill: &mut Option<SkillPack>,
+    state_dir: &Path,
+    ui: Ui,
+) {
+    if is_skill_enabled(id, &prefs.disabled_skills) {
+        prefs.disabled_skills.push(id.to_string());
+        if active_skill
+            .as_ref()
+            .is_some_and(|a| a.id.eq_ignore_ascii_case(id))
+        {
+            *active_skill = None;
+            prefs.active_skill = None;
+        }
+        let _ = prefs.save(state_dir);
+        ui.step_rust(
+            "SKILL OFF",
+            &format!("disabled '{id}' — Lead will NOT see or route it (saved)"),
+            true,
+        );
+    } else {
+        prefs
+            .disabled_skills
+            .retain(|d| !d.eq_ignore_ascii_case(id));
+        let _ = prefs.save(state_dir);
+        ui.step_rust(
+            "SKILL ON",
+            &format!("enabled '{id}' — Lead may route it to matching sub-agents (saved)"),
+            true,
+        );
+    }
+}
+
+fn print_skill_detail_card(skill: &SkillPack, disabled: &[String], ui: Ui) {
+    let status = if is_skill_enabled(&skill.id, disabled) {
+        "ENABLED"
+    } else {
+        "DISABLED (hidden from Lead)"
+    };
+    let loc = skill
+        .path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "embedded in qtr binary".to_string());
+    let mut lines = vec![
+        format!("ID:          {}  [{}]", skill.id, skill.source.tag()),
+        format!("Status:      {status}"),
+        format!(
+            "Size:        {} bytes (~{} tokens)",
+            skill.body.len(),
+            skill.approx_tokens()
+        ),
+        format!("Location:    {loc}"),
+        format!("Description: {}", skill.description),
+        "---".to_string(),
+    ];
+    for l in skill.body.lines().take(40) {
+        lines.push(l.to_string());
+    }
+    if skill.body.lines().count() > 40 {
+        lines.push("… (truncated in preview)".to_string());
+    }
+    ui.notice_card(&format!("SKILL PREVIEW · {}", skill.id), &lines, Tone::Info);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_skill_command(
+    base_args: &CliArgs,
+    worktree: &Path,
+    branch: &str,
+    state_dir: &Path,
+    engine_mode: EngineMode,
+    lead_provider: LeadProvider,
+    dev_provider: DevProvider,
+    codex_cfg: &CodexConfig,
+    agy_lead_cfg: &AgyLeadConfig,
+    agy_cfg: &AgyConfig,
+    claude_cfg: &GenericCliConfig,
+    gemini_cfg: &GenericCliConfig,
+    live: bool,
+    default_rounds: u32,
+    subagent_timeout_secs: u64,
+    max_parallel_subagents: usize,
+    approval_policy: ApprovalPolicy,
+    session_access: SessionAccess,
+    verify_snapshot: Option<&str>,
+    prefs: &mut EnginePreferences,
+    active_skill: &mut Option<SkillPack>,
+    skill_mode: &mut SkillRoutingMode,
+    repo_memory: &mut RepoMemory,
+    arg_rest: &str,
+    ui: Ui,
+) {
+    let _ = (branch, dev_provider);
+    if arg_rest.is_empty() {
+        let (all, _) = discover_skills(worktree);
+        let en = all
+            .iter()
+            .filter(|s| is_skill_enabled(&s.id, &prefs.disabled_skills))
+            .count();
+        let pinned = active_skill
+            .as_ref()
+            .map(|s| format!("{} [{}]", s.id, s.source.tag()))
+            .unwrap_or_else(|| "none (Lead auto-routes enabled skills)".to_string());
+        ui.notice_card(
+            "QTR SKILL STATUS",
+            &[
+                format!("Routing mode: {}  (change: /skill mode auto|manual)", skill_mode.as_str()),
+                format!("Enabled pool: {en}/{} skills  (manage: /skills)", all.len()),
+                format!("Pinned skill: {pinned}"),
+                "Search:   /skill search rust  ·  /skill search --online security"
+                    .to_string(),
+                "Manage:   /skill import · /skill install <src> · /skill show <id> · /skill enable|disable <id>"
+                    .to_string(),
+            ],
+            Tone::Info,
+        );
+        return;
+    }
+
+    let mut sp = arg_rest.splitn(2, char::is_whitespace);
+    let sub = sp.next().unwrap_or("");
+    let tail = sp.next().map(str::trim).unwrap_or("");
+
+    match sub.to_ascii_lowercase().as_str() {
+        "off" | "none" | "clear" => {
+            *active_skill = None;
+            prefs.active_skill = None;
+            let _ = prefs.save(state_dir);
+            ui.step_rust("SKILL", "unpinned active skill pack", true);
+        }
+        "mode" => match SkillRoutingMode::parse_str(tail) {
+            Ok(m) => {
+                *skill_mode = m;
+                prefs.skill_mode = Some(m.as_str().to_string());
+                let _ = prefs.save(state_dir);
+                ui.step_rust(
+                    "SKILL MODE",
+                    &format!("set to '{}' (saved)", m.as_str()),
+                    true,
+                );
+            }
+            Err(e) => println!("  {} {}", ui.red("✕"), e),
+        },
+        "enable" | "on" => {
+            if tail.is_empty() {
+                println!("  {} usage: /skill enable <id>", ui.muted("skill:"));
+                return;
+            }
+            match find_skill(worktree, tail) {
+                Ok(s) => {
+                    prefs
+                        .disabled_skills
+                        .retain(|d| !d.eq_ignore_ascii_case(&s.id));
+                    let _ = prefs.save(state_dir);
+                    ui.step_rust(
+                        "SKILL ON",
+                        &format!("enabled '{}' for Lead routing (saved)", s.id),
+                        true,
+                    );
+                }
+                Err(e) => println!("  {} {}", ui.red("✕"), e),
+            }
+        }
+        "disable" => {
+            if tail.is_empty() {
+                println!("  {} usage: /skill disable <id>", ui.muted("skill:"));
+                return;
+            }
+            match find_skill(worktree, tail) {
+                Ok(s) => {
+                    if is_skill_enabled(&s.id, &prefs.disabled_skills) {
+                        prefs.disabled_skills.push(s.id.clone());
+                    }
+                    if active_skill
+                        .as_ref()
+                        .is_some_and(|a| a.id.eq_ignore_ascii_case(&s.id))
+                    {
+                        *active_skill = None;
+                        prefs.active_skill = None;
+                    }
+                    let _ = prefs.save(state_dir);
+                    ui.step_rust(
+                        "SKILL OFF",
+                        &format!("disabled '{}' — hidden from Lead (saved)", s.id),
+                        true,
+                    );
+                }
+                Err(e) => println!("  {} {}", ui.red("✕"), e),
+            }
+        }
+        "show" | "view" | "cat" | "inspect" => {
+            if tail.is_empty() {
+                println!("  {} usage: /skill show <id>", ui.muted("skill:"));
+                return;
+            }
+            match find_skill(worktree, tail) {
+                Ok(s) => print_skill_detail_card(&s, &prefs.disabled_skills, ui),
+                Err(e) => println!("  {} {}", ui.red("✕"), e),
+            }
+        }
+        "new" | "create" => {
+            let mut np = tail.split_whitespace();
+            let id = np.next().unwrap_or("");
+            let scope = np.next().unwrap_or("repo");
+            let (dir, src) = if scope.eq_ignore_ascii_case("user") {
+                match user_skills_dir() {
+                    Some(d) => (d, SkillSource::User),
+                    None => {
+                        println!("  {} could not determine user skills dir", ui.red("✕"));
+                        return;
+                    }
+                }
+            } else {
+                (repo_skills_dir(worktree), SkillSource::Repo)
+            };
+            match scaffold_skill_template(&dir, id, "", src) {
+                Ok(path) => ui.step_rust(
+                    "SKILL CREATED",
+                    &format!(
+                        "created {} [{}] — edit it & use `/skill show {id}`",
+                        path.display(),
+                        src.tag()
+                    ),
+                    true,
+                ),
+                Err(e) => println!("  {} {}", ui.red("✕"), e),
+            }
+        }
+        "remove" | "rm" | "delete" | "uninstall" => {
+            let mut rp = tail.split_whitespace();
+            let id = rp.next().unwrap_or("");
+            let force = matches!(rp.next(), Some("yes") | Some("y"));
+            let skill = match find_skill(worktree, id) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("  {} {}", ui.red("✕"), e);
+                    return;
+                }
+            };
+            if skill.source == SkillSource::BuiltIn {
+                ui.step_rust(
+                    "SKILL",
+                    &format!(
+                        "built-in '{}' cannot be deleted — use `/skill disable {}` instead",
+                        skill.id, skill.id
+                    ),
+                    false,
+                );
+                return;
+            }
+            let ok = if force {
+                true
+            } else if io::stdin().is_terminal() {
+                ask_owner_yes_no(&format!(
+                    "Delete skill '{}' [{}] file? [y/N]: ",
+                    skill.id,
+                    skill.source.tag()
+                ))
+            } else {
+                ui.step_rust(
+                    "SKILL",
+                    &format!(
+                        "confirmation required — run `/skill remove {} yes`",
+                        skill.id
+                    ),
+                    false,
+                );
+                return;
+            };
+            if ok {
+                match remove_skill_file(&skill) {
+                    Ok(path) => {
+                        if active_skill.as_ref().is_some_and(|a| a.id == skill.id) {
+                            *active_skill = None;
+                            prefs.active_skill = None;
+                            let _ = prefs.save(state_dir);
+                        }
+                        ui.step_rust(
+                            "SKILL REMOVED",
+                            &format!("deleted {}", path.display()),
+                            true,
+                        );
+                    }
+                    Err(e) => println!("  {} {}", ui.red("✕"), e),
+                }
+            }
+        }
+        "search" | "find" => {
+            let online = tail
+                .split_whitespace()
+                .any(|t| t == "--online" || t == "-o");
+            let query: String = tail
+                .split_whitespace()
+                .filter(|t| *t != "--online" && *t != "-o")
+                .collect::<Vec<_>>()
+                .join(" ");
+            if online {
+                if query.is_empty()
+                    || (query.starts_with('<') && query.ends_with('>'))
+                    || query.eq_ignore_ascii_case("query")
+                {
+                    println!(
+                        "  {} replace the placeholder with a real keyword, e.g.  /skill search --online security   or   /skill search --online react",
+                        ui.muted("tip:")
+                    );
+                    return;
+                }
+                ui.step_rust(
+                    "SKILL SEARCH",
+                    &format!("querying skills.sh registry for '{query}' (read-only HTTPS)…"),
+                    true,
+                );
+                match search_online_skills(&query, 8) {
+                    Ok(hits) if hits.is_empty() => {
+                        ui.step_rust(
+                            "SKILL SEARCH",
+                            &format!("no online matches for '{query}'"),
+                            false,
+                        );
+                    }
+                    Ok(hits) => {
+                        ui.online_skills_card(
+                            &format!("ONLINE SKILLS.SH · '{query}'"),
+                            &hits,
+                            "Install: /skill install <owner/repo/skill>  (previews & asks confirmation; scripts never run)",
+                        );
+                    }
+                    Err(e) => println!("  {} {}", ui.red("✕"), e),
+                }
+            } else {
+                let hits = search_local_skills(worktree, &query, &prefs.disabled_skills);
+                if hits.is_empty() {
+                    ui.step_rust(
+                        "SKILL SEARCH",
+                        &format!(
+                            "no local matches for '{query}' (try: /skill search --online {query})"
+                        ),
+                        false,
+                    );
+                    return;
+                }
+                let shown: Vec<LocalSkillSearchHit> = hits.into_iter().take(15).collect();
+                ui.skill_list_card(
+                    &format!(
+                        "LOCAL SKILLS · {}",
+                        if query.is_empty() { "all" } else { &query }
+                    ),
+                    &shown,
+                    "Import: /skill import <id>  ·  Online: /skill search --online security  ·  Toggle: /skills",
+                );
+            }
+        }
+        "import" => {
+            let mut ip = tail.split_whitespace();
+            let pick = ip.next().unwrap_or("");
+            let explicit_yes = matches!(ip.next(), Some("yes") | Some("y"));
+            let cands = discover_external_local_skills();
+            if cands.is_empty() {
+                ui.step_rust(
+                    "SKILL IMPORT",
+                    "no external SKILL.md files found (~/.agents/skills, ~/.gemini/config/skills)",
+                    false,
+                );
+                return;
+            }
+            if pick.is_empty() || pick.eq_ignore_ascii_case("list") {
+                let mut rows: Vec<LocalSkillSearchHit> = cands
+                    .iter()
+                    .map(|c| LocalSkillSearchHit {
+                        id: c.id.clone(),
+                        description: if c.raw_valid {
+                            c.description.clone()
+                        } else {
+                            format!(
+                                "Cannot auto-import: {}",
+                                c.warning.as_deref().unwrap_or("invalid or oversized")
+                            )
+                        },
+                        source_label: c.origin.clone(),
+                        installed: false,
+                        enabled: false,
+                        valid: c.raw_valid,
+                        size_bytes: c.size_bytes,
+                        score: 1,
+                    })
+                    .collect();
+                rows.sort_by(|a, b| b.valid.cmp(&a.valid).then_with(|| a.id.cmp(&b.id)));
+                rows.truncate(20);
+                ui.skill_list_card(
+                    "IMPORTABLE LOCAL SKILLS",
+                    &rows,
+                    "Import: /skill import <id>  (previews & asks confirmation; pure Markdown only, >12KB skipped)",
+                );
+                return;
+            }
+            let Some(cand) = cands.iter().find(|c| c.id.eq_ignore_ascii_case(pick)) else {
+                ui.step_rust(
+                    "SKILL IMPORT",
+                    &format!("external skill '{pick}' not found (run `/skill import` to list)"),
+                    false,
+                );
+                return;
+            };
+            if !cand.raw_valid {
+                ui.step_rust(
+                    "SKILL IMPORT",
+                    &format!(
+                        "cannot import '{}': {}",
+                        cand.id,
+                        cand.warning.as_deref().unwrap_or("invalid format")
+                    ),
+                    false,
+                );
+                return;
+            }
+            let Ok(raw_md) = std::fs::read_to_string(&cand.path) else {
+                ui.step_rust("SKILL IMPORT", "failed to read source file", false);
+                return;
+            };
+            let Some(dest_dir) = user_skills_dir() else {
+                ui.step_rust("SKILL IMPORT", "cannot resolve ~/.config/qtr/skills", false);
+                return;
+            };
+            confirm_and_install_skill(
+                &dest_dir,
+                SkillSource::User,
+                &cand.path.display().to_string(),
+                &raw_md,
+                explicit_yes,
+                ui,
+            );
+        }
+        "install" | "add" => {
+            let mut ip = tail.split_whitespace();
+            let src_arg = ip.next().unwrap_or("");
+            let mut scope = "user";
+            let mut explicit_yes = false;
+            for tok in ip {
+                match tok.to_ascii_lowercase().as_str() {
+                    "repo" | "local" => scope = "repo",
+                    "user" | "global" => scope = "user",
+                    "yes" | "y" | "confirm" => explicit_yes = true,
+                    _ => {}
+                }
+            }
+            if src_arg.is_empty() {
+                println!(
+                    "  {} usage: /skill install <local-path | https://url | owner/repo/skill> [user|repo]",
+                    ui.muted("skill:")
+                );
+                return;
+            }
+            let (dest_dir, dest_src) = if scope == "repo" {
+                (repo_skills_dir(worktree), SkillSource::Repo)
+            } else {
+                match user_skills_dir() {
+                    Some(d) => (d, SkillSource::User),
+                    None => {
+                        println!("  {} cannot resolve user skills directory", ui.red("✕"));
+                        return;
+                    }
+                }
+            };
+            let loaded = if src_arg.starts_with("https://") {
+                fetch_https_markdown(src_arg).map(|md| (src_arg.to_string(), md))
+            } else if Path::new(src_arg).exists() {
+                let p = Path::new(src_arg);
+                let md_path = if p.is_dir() {
+                    p.join("SKILL.md")
+                } else {
+                    p.to_path_buf()
+                };
+                std::fs::read_to_string(&md_path)
+                    .map(|md| (md_path.display().to_string(), md))
+                    .map_err(|e| {
+                        crate::error::RunnerError::new(
+                            crate::error::StopKind::IoError,
+                            format!("read {}: {e}", md_path.display()),
+                        )
+                    })
+            } else if let Some((repo, skill_id)) = src_arg.rsplit_once('/') {
+                let urls = resolve_github_skill_raw_urls(repo, skill_id);
+                if urls.is_empty() {
+                    Err(crate::error::RunnerError::new(
+                        crate::error::StopKind::ConfigError,
+                        "expected local path, https:// URL, or owner/repo/skill slug",
+                    ))
+                } else {
+                    let mut fetched = None;
+                    for u in urls {
+                        if let Ok(md) = fetch_https_markdown(&u) {
+                            fetched = Some((u, md));
+                            break;
+                        }
+                    }
+                    fetched.ok_or_else(|| {
+                        crate::error::RunnerError::new(
+                            crate::error::StopKind::IoError,
+                            format!("could not locate SKILL.md for '{src_arg}' on raw.githubusercontent.com"),
+                        )
+                    })
+                }
+            } else {
+                Err(crate::error::RunnerError::new(
+                    crate::error::StopKind::ConfigError,
+                    format!(
+                        "source '{src_arg}' not found (use path, https:// URL, or owner/repo/skill)"
+                    ),
+                ))
+            };
+            match loaded {
+                Ok((origin, raw_md)) => {
+                    confirm_and_install_skill(
+                        &dest_dir,
+                        dest_src,
+                        &origin,
+                        &raw_md,
+                        explicit_yes,
+                        ui,
+                    );
+                }
+                Err(e) => println!("  {} {}", ui.red("✕"), e),
+            }
+        }
+        _ => {
+            // Pin skill (and optionally run a goal right away with it).
+            match find_skill(worktree, sub) {
+                Ok(s) => {
+                    // Ensure explicitly pinned skill is enabled.
+                    prefs
+                        .disabled_skills
+                        .retain(|d| !d.eq_ignore_ascii_case(&s.id));
+                    *active_skill = Some(s.clone());
+                    prefs.active_skill = Some(s.id.clone());
+                    let _ = prefs.save(state_dir);
+                    ui.step_rust(
+                        "SKILL",
+                        &format!(
+                            "pinned '{}' [{}] (mode={})",
+                            s.id,
+                            s.source.tag(),
+                            skill_mode.as_str()
+                        ),
+                        true,
+                    );
+                    if !tail.is_empty() {
+                        if !live {
+                            println!(
+                                "  {} {}",
+                                ui.amber("DRY RUN"),
+                                ui.muted("Skill pinned. Type /exec on to run it live.")
+                            );
+                        } else if let Some(lead) = build_session_lead(
+                            engine_mode,
+                            lead_provider,
+                            codex_cfg,
+                            agy_lead_cfg,
+                            claude_cfg,
+                            gemini_cfg,
+                        ) {
+                            let _ = base_args;
+                            let pool = list_enabled_skills(worktree, &prefs.disabled_skills);
+                            let briefs = build_skill_briefs(&s, tail);
+                            repo_memory.record_and_save(
+                                state_dir,
+                                "Owner",
+                                MemoryKind::Chat,
+                                &format!("/skill {} {tail}", s.id),
+                            );
+                            run_discussion_flow(
+                                worktree,
+                                state_dir,
+                                &lead,
+                                agy_cfg,
+                                tail,
+                                &briefs,
+                                default_rounds,
+                                subagent_timeout_secs,
+                                max_parallel_subagents,
+                                approval_policy,
+                                session_access,
+                                &pool,
+                                Some(&s),
+                                *skill_mode,
+                                verify_snapshot,
+                                repo_memory,
+                                ui,
+                            );
+                        } else {
+                            println!(
+                                "  {} no-codex mode has no Lead engine; use /engine agy-solo or /engine dual.",
+                                ui.amber("!")
+                            );
+                        }
+                    }
+                }
+                Err(e) => println!("  {} {}", ui.red("✕"), e),
+            }
+        }
+    }
+}
+
+fn confirm_and_install_skill(
+    dest_dir: &Path,
+    dest_src: SkillSource,
+    origin: &str,
+    raw_md: &str,
+    explicit_yes: bool,
+    ui: Ui,
+) {
+    let preview = match parse_skill_markdown(raw_md, dest_src) {
+        Ok(p) => p,
+        Err(reason) => {
+            ui.step_rust("SKILL REJECTED", &reason, false);
+            return;
+        }
+    };
+    let mut lines = vec![
+        format!("Skill ID:    {}  ->  {} [{}]", preview.id, dest_dir.display(), dest_src.tag()),
+        format!("Origin:      {origin}"),
+        format!("Size:        {} bytes (~{} tokens)", raw_md.len(), preview.approx_tokens()),
+        format!("Description: {}", preview.description),
+        "Safety:      Pure Markdown guidance ONLY (scripts ignored, --sandbox stays ON). Review for prompt-injection before confirming.".to_string(),
+        "---".to_string(),
+    ];
+    for l in preview.body.lines().take(12) {
+        lines.push(l.to_string());
+    }
+    if preview.body.lines().count() > 12 {
+        lines.push("… (more lines truncated in preview)".to_string());
+    }
+    ui.notice_card("CONFIRM /skill INSTALL — PREVIEW", &lines, Tone::Warn);
+
+    let confirmed = if explicit_yes {
+        true
+    } else if io::stdin().is_terminal() {
+        ask_owner_yes_no(&format!(
+            "Install skill '{}' into [{}]? [y/N]: ",
+            preview.id,
+            dest_src.tag()
+        ))
+    } else {
+        ui.step_rust(
+            "SKILL",
+            "confirmation required — pass `yes` (or confirm interactively in terminal)",
+            false,
+        );
+        return;
+    };
+
+    if !confirmed {
+        ui.step_rust("SKILL", "installation cancelled", true);
+        return;
+    }
+
+    match install_skill_markdown(dest_dir, dest_src, raw_md) {
+        Ok((saved, path)) => ui.step_rust(
+            "SKILL INSTALLED",
+            &format!(
+                "{} -> {} (use `/skill show {}` or `/skills`)",
+                saved.id,
+                path.display(),
+                saved.id
+            ),
+            true,
+        ),
+        Err(e) => println!("  {} {}", ui.red("✕"), e),
     }
 }

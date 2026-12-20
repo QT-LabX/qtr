@@ -9,7 +9,7 @@ Coordinate a **read-only Technical Lead** and **sandboxed Developer / parallel s
 [![CI](https://github.com/QT-LabX/qtr/actions/workflows/ci.yml/badge.svg)](https://github.com/QT-LabX/qtr/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-dc2626.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-f97316.svg)](Cargo.toml)
-[![Version](https://img.shields.io/badge/Release-v0.3.0-ffffff.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Release-v0.4.0-ffffff.svg)](CHANGELOG.md)
 
 [Quickstart](#-quickstart-linux--fedora) • [Architecture](#-system-architecture) • [Access Ladder](#-4-level-access--safety-ladder) • [Slash Commands](#-interactive-slash-commands) • [Safety Model](#-safety-model) • [Contributing](CONTRIBUTING.md)
 
@@ -228,7 +228,8 @@ Type `/` inside `qtr` for the **live autocomplete palette** (`Tab` completes, `�
 | | `/config [reset]` | Full interactive settings dashboard saved to `<state_dir>/preferences.toml` |
 | | `/engine [mode\|a+b]` | Scan installed AI CLIs & pick Dual Lead/Dev pair (`dual`, `agy-solo`, `claude+agy`, `gemini+agy`) |
 | | `/access [mode]` · `/readonly` | Switch `read-only` / `edit` / `auto` / `full` (session-only Lead-delegated) with confirmation |
-| | `/skills` · `/skill <name> [g]` | List, attach, or detach validated YAML-frontmatter Markdown skill packs |
+| **Skills & Routing** | `/skills` | Interactive ON/OFF skill checklist & routing mode (`auto` \| `manual`) |
+| | `/skill [cmd\|name]` | `search [--online]`, `import`, `install`, `show`, `enable`/`disable`, `new`, `remove`, `mode` — progressive per-sub-agent routing |
 | | `/rounds` · `/timeout` · `/concurrency` | Tune debate rounds (`1–5`), sub-agent timeout (`30–900s`), and parallel waves (`1–6`) |
 | **Workflow** | `/dev [status\|start\|logs\|popout\|stop]` | Manage background dev servers with URL probes, redacted logs & clean shutdown |
 | | `/verify [run\|clear]` | Run repo checks directly via QTR argv arrays & attach verified results to Lead/sub-agents |
@@ -256,7 +257,7 @@ Type `/` inside `qtr` for the **live autocomplete palette** (`Tab` completes, `�
 | `ui-ux-polish` | Theme consistency, accessibility, interaction states & responsiveness |
 | `release-readiness` | Exact SHA tracking, probes, rollback drills & external gate separation |
 
-Override or add custom skills in `$XDG_CONFIG_HOME/qtr/skills/*.md` (`user`) or `<repo>/.qtr/skills/*.md` (`repo`, highest precedence).
+Override, import from `~/.agents/skills` & `~/.gemini/config/skills` (`/skill import`), install from local path / `https://` / `skills.sh` (`/skill search --online <q>` → `/skill install <owner/repo/skill>`), or add custom skills in `$XDG_CONFIG_HOME/qtr/skills/*.md` (`user`) or `<repo>/.qtr/skills/*.md` (`repo`, highest precedence). In `auto` mode, Lead sees only compact 1-line enabled descriptions and routes 0–1 skill per sub-agent (never resending full bodies on `--conversation` follow-up rounds).
 
 ---
 

@@ -105,14 +105,14 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         cmd: "/skill",
-        display: "/skill <name> [g]",
-        desc: "Attach/detach skill pack (or run goal)",
+        display: "/skill [cmd|name]",
+        desc: "Search, import, install, inspect, enable/disable skills",
         takes_arg: true,
     },
     CommandSpec {
         cmd: "/skills",
         display: "/skills",
-        desc: "List built-in, user, and repo skill packs",
+        desc: "Interactive ON/OFF skill checklist & routing mode",
         takes_arg: false,
     },
     CommandSpec {
@@ -426,13 +426,22 @@ pub fn compute_hints(input: &str, ctx: &HintContext) -> Vec<HintItem> {
                 true,
             ),
             "/skill" => {
-                let mut pairs: Vec<(&str, &str)> = ctx
-                    .skill_ids
-                    .iter()
-                    .map(|s| (s.as_str(), "Attach skill pack"))
-                    .collect();
-                pairs.push(("off", "Detach active skill pack"));
-                filter_simple_hints(&pairs, arg_prefix, false)
+                let mut pairs: Vec<(&str, &str)> = vec![
+                    ("search", "Search local skills (--online for skills.sh)"),
+                    ("import", "Import SKILL.md from ~/.agents & ~/.gemini"),
+                    ("install", "Install .md / SKILL.md / https:// / owner/repo"),
+                    ("show", "Preview full metadata & body of a skill"),
+                    ("enable", "Enable a skill for Lead routing (saved)"),
+                    ("disable", "Hide a skill from Lead completely (saved)"),
+                    ("mode", "Switch Lead routing: auto | manual"),
+                    ("new", "Create a custom skill template"),
+                    ("remove", "Uninstall a user or repo skill file"),
+                    ("off", "Detach pinned skill"),
+                ];
+                for s in &ctx.skill_ids {
+                    pairs.push((s.as_str(), "Pin skill pack (or run goal)"));
+                }
+                filter_simple_hints(&pairs, arg_prefix, true)
             }
             "/approvals" | "/approval" => filter_simple_hints(
                 &[

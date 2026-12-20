@@ -2115,8 +2115,8 @@ fi
 
     let log = fs::read_to_string(&prompts_log).unwrap();
     assert!(
-        log.contains("Active Skill Pack: security-audit"),
-        "expected security-audit skill injected in prompts: {log}"
+        log.contains("Assigned Skill Pack: security-audit"),
+        "expected security-audit skill injected in sub-agent prompts: {log}"
     );
     assert!(
         log.contains("CONV=sa-conv-1") && log.contains("CONV=sa-conv-2"),
@@ -3375,5 +3375,172 @@ fi
     assert!(
         s2.contains("access=read-only"),
         "fresh session after full must auto-lock back to read-only: {s2}"
+    );
+}
+
+#[test]
+fn skill_hub_import_disable_and_lead_per_subagent_routing() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let env = TestEnv::new("skill-hub-routing");
+    let user_skills = env.root.join("user-skills");
+    let ext_root = env.root.join("ext-skills");
+    let ext_skill_dir = ext_root.join("rust-audit");
+    fs::create_dir_all(&user_skills).unwrap();
+    fs::create_dir_all(&ext_skill_dir).unwrap();
+    fs::write(
+        ext_skill_dir.join("SKILL.md"),
+        "---\nname: rust-audit\ndescription: Audit Rust error handling and unsafe blocks\n---\nCheck every unwrap() and unsafe block.\n",
+    )
+    .unwrap();
+
+    let lead_log = env.root.join("lead.prompts");
+    let sa_dir = env.root.join("sa-prompts");
+    fs::create_dir_all(&sa_dir).unwrap();
+    let agy = env.write_script(
+        "fake-agy-skills",
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "--version" ]; then echo "1.6.1 (test)"; exit 0; fi
+prompt=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --print|--prompt|-p) prompt="$arg" ;;
+  esac
+  prev="$arg"
+done
+if echo "$prompt" | grep -q "pure coordinator router"; then
+  printf '===LEAD===\n%s\n' "$prompt" >> "{lead_log}"
+  cat <<'JSON'
+{{"conversation_id":"lead-sk-1","status":"SUCCESS","response":"```json\n{{\"action\":\"discuss_with_agy\",\"reply\":\"Routing specific skills per sub-agent.\",\"rounds\":1,\"subagents\":[{{\"name\":\"auth-check\",\"role\":\"Security\",\"task\":\"Check auth\",\"skill\":\"security-audit\",\"skill_note\":\"focus strictly on RBAC\"}},{{\"name\":\"test-plan\",\"role\":\"TDD\",\"task\":\"Add tests\",\"skill\":\"tdd-feature\",\"skill_note\":null}},{{\"name\":\"general-qa\",\"role\":\"QA\",\"task\":\"General summary\",\"skill\":null,\"skill_note\":null}}],\"summary_hint\":null,\"service_names\":[]}}\n```","usage":{{"total_tokens":40}}}}
+JSON
+elif echo "$prompt" | grep -q "reviewing AGY sub-agent outputs"; then
+  echo '{{"conversation_id":"lead-sk-2","status":"SUCCESS","response":"{{\"action\":\"conclude\",\"reply\":\"All 3 specialists completed with targeted skills.\",\"follow_ups\":[]}}","usage":{{"total_tokens":30}}}}'
+else
+  name="$(echo "$prompt" | sed -n 's/^Your name: //p' | head -n 1)"
+  printf '%s' "$prompt" > "{sa_dir}/${{name}}.prompt"
+  echo '{{"conversation_id":"sa-sk-ok","status":"SUCCESS","response":"Lane complete.","usage":{{"total_tokens":20}}}}'
+fi
+"#,
+            lead_log = lead_log.display(),
+            sa_dir = sa_dir.display()
+        ),
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qtr"))
+        .env("QTR_USER_SKILLS_DIR", &user_skills)
+        .env("QTR_EXTERNAL_SKILLS_DIRS", &ext_root)
+        .args([
+            "--worktree",
+            env.repo.to_str().unwrap(),
+            "--state-dir",
+            env.state.to_str().unwrap(),
+            "--engine",
+            "agy-solo",
+            "--codex-bin",
+            "/nonexistent/codex",
+            "--agy-bin",
+            agy.to_str().unwrap(),
+            "--no-color",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            b"/skill disable ui-ux-polish\n/skill search rust\n/skill import rust-audit\n/skill import rust-audit yes\n/skill show rust-audit\naudit auth and tests\n/skill remove rust-audit yes\n/quit\n",
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+
+    assert!(
+        stdout.contains("disabled 'ui-ux-polish'"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("rust-audit") && stdout.contains("↓ import"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("confirmation required"),
+        "import must confirm: {stdout}"
+    );
+    assert!(stdout.contains("SKILL INSTALLED"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("SKILL PREVIEW · rust-audit"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("skill:security-audit"),
+        "expected SA badge: {stdout}"
+    );
+    assert!(
+        stdout.contains("skill:tdd-feature"),
+        "expected SA badge: {stdout}"
+    );
+    assert!(stdout.contains("SKILL REMOVED"), "stdout: {stdout}");
+
+    // Lead received compact enabled-only catalog: rust-audit visible, ui-ux-polish HIDDEN, no full bodies!
+    let lead_p = fs::read_to_string(&lead_log).unwrap();
+    assert!(
+        lead_p.contains("Skill Routing Mode: AUTO"),
+        "lead prompt: {lead_p}"
+    );
+    assert!(
+        lead_p.contains("- rust-audit:"),
+        "lead should see enabled rust-audit: {lead_p}"
+    );
+    assert!(
+        lead_p.contains("- security-audit:"),
+        "lead should see security-audit: {lead_p}"
+    );
+    assert!(
+        !lead_p.contains("ui-ux-polish"),
+        "disabled skill must be hidden from Lead: {lead_p}"
+    );
+    assert!(
+        !lead_p.contains("Check every unwrap() and unsafe block."),
+        "Lead prompt must NOT receive full skill body (progressive disclosure!): {lead_p}"
+    );
+
+    // Each sub-agent received ONLY its own assigned skill body (zero cross-contamination / zero waste).
+    let auth_p = fs::read_to_string(sa_dir.join("auth-check.prompt")).unwrap();
+    let tdd_p = fs::read_to_string(sa_dir.join("test-plan.prompt")).unwrap();
+    let qa_p = fs::read_to_string(sa_dir.join("general-qa.prompt")).unwrap();
+
+    assert!(
+        auth_p.contains("Assigned Skill Pack: security-audit"),
+        "{auth_p}"
+    );
+    assert!(auth_p.contains("focus strictly on RBAC"), "{auth_p}");
+    assert!(
+        !auth_p.contains("Assigned Skill Pack: tdd-feature"),
+        "{auth_p}"
+    );
+
+    assert!(
+        tdd_p.contains("Assigned Skill Pack: tdd-feature"),
+        "{tdd_p}"
+    );
+    assert!(
+        !tdd_p.contains("Assigned Skill Pack: security-audit"),
+        "{tdd_p}"
+    );
+
+    assert!(
+        !qa_p.contains("Assigned Skill Pack:"),
+        "general-qa should get 0 skill tokens: {qa_p}"
     );
 }
