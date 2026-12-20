@@ -2,6 +2,47 @@
 
 All notable changes to `qtr` (`qtlabx-relay`) are documented in this file.
 
+## [0.9.1] — 2026-12-20
+
+Phase 1–3 deep audit fixes.
+
+### Fixed
+- **Audit chain fail-closed & unambiguous hashing (`src/audit.rs`):** `append_event` now fails closed on unreadable/corrupt `audit.jsonl` instead of restarting at `seq=1`, and `entry_hash` length-prefixes variable fields to prevent newline smuggling.
+- **Policy-as-code full enforcement (`src/policy.rs`, `src/git.rs`, `src/workflow.rs`):**
+  - `forbidden_paths` basename rules (e.g. `.env`) now block nested paths like `apps/api/.env` and `.env.*` variants.
+  - Added `git::diff_line_count` (`git diff --numstat HEAD`) and enforced real `max_diff_lines` in both `workflow.rs` and `qtr policy check`.
+  - Enforced `require_checks` and `forbidden_commands` before executing milestone checks, and checked active `claude`/`gemini`/`complex_review_model` against `allowed_models`.
+- **Fail-over classifier precision & coverage (`src/failover.rs`, `src/workflow.rs`):** Replaced bare `"429"` substring matching with explicit HTTP/status contexts (`http 429`, `status 429`, etc.), wired Claude/Gemini/AGY exits to log `failover_eligible` to `audit.jsonl`.
+- **PR safety & redaction (`src/github_pr.rs`, `src/state.rs`):** Added defense-in-depth `redact_secrets`, explicit `--head <branch>`, refused `--execute` when audit chain verification fails, and used `StateStore::load_ledger_from`.
+- **Worktree hygiene (`src/worktree.rs`):** Lossless `OsStr` path passing, `.gitignore` reminder for `.qtr-worktrees/`, and cleanup of empty parent dir on failure.
+- **Windows repeat `doctor --fix` (`src/doctor.rs`) & completions parity (`src/completions.rs`):** Removes pre-existing `preferences.toml.bak` before rename, added `--dry` and `--target-ref` aliases, and added a unit test verifying 100% flag parity with `cli.rs`.
+
+## [0.9.0] — 2026-12-20
+
+Phase 3 of `docs/AUDIT-AND-ROADMAP.md` (power features).
+
+### Added
+- **Tamper-evident hash-chained audit log (`src/audit.rs`, F-01):** Pure-Rust FIPS 180-4 SHA-256 (NIST-verified, zero new crates) chaining every secret-redacted entry in `<state_dir>/audit.jsonl` (`0600`). Added `qtr audit verify` / `qtr audit tail` and `doctor` chain checks.
+- **Policy-as-code (`src/policy.rs`, F-02):** Strict `qtr.policy.toml` (`deny_unknown_fields`) enforcing `allowed_paths`, `forbidden_paths`, `forbidden_commands`, `max_diff_lines`, `allowed_models`, `allow_local_commit`, and `require_checks` inside Rust (`workflow.rs` + `doctor.rs`). Added `qtr policy init` / `qtr policy check`.
+- **Provider fail-over foundation (`src/failover.rs`, F-08):** Classifies `quota_exhausted`, `rate_limited`, `auth_expired`, and `cli_unavailable` (never failing over on sandbox denials) and exposes deterministic installed-provider fallback chains; surfaced in AGY exit errors.
+- **Git worktree isolation (`src/worktree.rs`, F-16):** Added `qtr worktree [list|create <id>|remove <id>] [--execute]` (dry-run by default; strict milestone slug validation; creates `qtr/<id>` branches under `.qtr-worktrees/<id>` and logs to `audit.jsonl`).
+- **GitHub PR integration (`src/github_pr.rs`, F-24):** Added `qtr pr [--execute]` (dry-run Markdown preview by default from `ledger.json`, checks, and audit verification; `--execute` runs `gh pr create` via argv array).
+
+## [0.8.0] — 2026-12-20
+
+Phase 2 of `docs/AUDIT-AND-ROADMAP.md` (credibility & portability).
+
+### Fixed
+- **Windows `cargo test` failure (`src/detect.rs`):** Normalized detected relative paths (`strip_prefix`) to forward slashes (`/`) so multi-stack `cwd` values (e.g. `apps/mobile`) match identically on Windows, macOS, and Linux and keep generated `roadmap.toml` files portable across OSes.
+
+### Added
+- **Cross-platform integration smoke tests (`tests/cross_platform.rs`, B-04 / F-32):** Pure-Rust, bash-free tests covering `--version`, `--help`, `completions`, multi-stack `init` + `doctor`, `doctor --fix` corrupt-prefs backup, `diff`, and `rollback` dry-run on Linux, macOS, and Windows.
+- **SBOM & keyless build provenance (`.github/workflows/release.yml`, F-06):** Generates CycloneDX `qtr-sbom.cdx.json` from `Cargo.lock` and attaches GitHub Sigstore/SLSA provenance attestations to all release archives + `SHA256SUMS.txt`.
+- **Package-manager templates (`packaging/`, F-28):** Added Homebrew formula template (`packaging/homebrew/qtr.rb`), Scoop manifest template with `autoupdate` (`packaging/scoop/qtr.json`), and Cargo/release install guide (`packaging/README.md`).
+
+### Changed
+- **Modularized `src/shell/` (C-01, step 1):** Split `src/shell.rs` into `src/shell/mod.rs`, `src/shell/help.rs`, `src/shell/models.rs`, and `src/shell/memory_ui.rs` with zero behavior change.
+
 ## [0.7.1] — 2026-12-20
 
 ### Fixed

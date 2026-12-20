@@ -232,6 +232,41 @@ pub fn run_doctor(args: &CliArgs, ui: Ui) -> Result<(), RunnerError> {
         }
     }
 
+    // 3b. Policy-as-code & tamper-evident audit log status
+    match crate::policy::load_policy(&worktree) {
+        Ok(Some(policy)) => rows.push(DoctorRow {
+            level: DoctorLevel::Ok,
+            area: "policy".to_string(),
+            detail: format!(
+                "qtr.policy.toml valid (forbidden_paths={}, require_checks={})",
+                policy.forbidden_paths.len(),
+                policy.require_checks
+            ),
+        }),
+        Ok(None) => {}
+        Err(e) => rows.push(DoctorRow {
+            level: DoctorLevel::Fail,
+            area: "policy".to_string(),
+            detail: e.message,
+        }),
+    }
+    let audit_outcome = crate::audit::verify_chain(&state_dir);
+    if audit_outcome.total_entries > 0 || !audit_outcome.valid {
+        rows.push(DoctorRow {
+            level: if audit_outcome.valid {
+                DoctorLevel::Ok
+            } else {
+                DoctorLevel::Fail
+            },
+            area: "audit chain".to_string(),
+            detail: if audit_outcome.valid {
+                format!("VERIFIED ({} entries)", audit_outcome.total_entries)
+            } else {
+                format!("BROKEN: {}", audit_outcome.error.unwrap_or_default())
+            },
+        });
+    }
+
     // 4. Settings files validation
     if let Some(ref cfg) = cfg_opt {
         for (label, path_opt) in [
@@ -405,6 +440,9 @@ fn repair_corrupt_preferences(state_dir: &Path) -> Option<DoctorRow> {
         return None;
     }
     let backup = state_dir.join("preferences.toml.bak");
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
+    }
     let moved = fs::rename(&path, &backup).is_ok();
     Some(DoctorRow {
         level: if moved {

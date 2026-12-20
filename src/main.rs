@@ -1,3 +1,4 @@
+mod audit;
 mod chat;
 mod cli;
 mod completions;
@@ -6,11 +7,14 @@ mod detect;
 mod doctor;
 mod engine;
 mod error;
+mod failover;
 mod git;
+mod github_pr;
 mod limits;
 mod memory;
 mod plan;
 mod platform;
+mod policy;
 mod process;
 mod prompt;
 mod providers;
@@ -24,6 +28,7 @@ mod state;
 mod ui;
 mod update;
 mod workflow;
+mod worktree;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -68,6 +73,53 @@ fn main() -> ExitCode {
         Command::Rollback => run_rollback_command(&args, ui),
         Command::Update => update::run_update_command(&args, ui),
         Command::Completions => completions::run_completions(args.completion_shell.as_deref()),
+        Command::Audit => {
+            let (_wt, _br, state_dir) = match plan::resolve_worktree_and_branch(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Stopped: {e}");
+                    return ExitCode::from(e.kind.exit_code() as u8);
+                }
+            };
+            audit::run_audit_command(&state_dir, args.sub_args.first().map(String::as_str), ui)
+        }
+        Command::Policy => {
+            let (worktree, _br, _sd) = match plan::resolve_worktree_and_branch(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Stopped: {e}");
+                    return ExitCode::from(e.kind.exit_code() as u8);
+                }
+            };
+            policy::run_policy_command(&worktree, args.sub_args.first().map(String::as_str), ui)
+        }
+        Command::Worktree => {
+            let (worktree, _br, state_dir) = match plan::resolve_worktree_and_branch(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Stopped: {e}");
+                    return ExitCode::from(e.kind.exit_code() as u8);
+                }
+            };
+            worktree::run_worktree_command(
+                &worktree,
+                &state_dir,
+                args.sub_args.first().map(String::as_str),
+                args.sub_args.get(1).map(String::as_str),
+                args.execute,
+                ui,
+            )
+        }
+        Command::Pr => {
+            let (worktree, branch, state_dir) = match plan::resolve_worktree_and_branch(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Stopped: {e}");
+                    return ExitCode::from(e.kind.exit_code() as u8);
+                }
+            };
+            github_pr::run_pr_command(&worktree, &state_dir, &branch, args.execute, ui)
+        }
         Command::Run => run_command(&args, ui),
     };
 

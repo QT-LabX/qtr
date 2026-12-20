@@ -131,7 +131,7 @@ pub fn detect_project_stack(worktree: &Path) -> DetectedStack {
             subdirs.sort();
             for sub in subdirs {
                 if let Ok(rel) = sub.strip_prefix(worktree) {
-                    flutter_dirs.push(Some(rel.to_string_lossy().to_string()));
+                    flutter_dirs.push(Some(rel.to_string_lossy().replace('\\', "/")));
                 }
             }
         }
@@ -203,7 +203,7 @@ fn detect_npm_workspaces(worktree: &Path, checks: &mut Vec<CheckCommand>) {
         let Ok(rel) = sub.strip_prefix(worktree) else {
             continue;
         };
-        let rel_str = rel.to_string_lossy().to_string();
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
         if let Ok(raw) = fs::read_to_string(sub.join("package.json"))
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
             && val

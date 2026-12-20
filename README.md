@@ -9,7 +9,7 @@ Coordinate a **read-only Technical Lead** and **sandboxed Developer / parallel s
 [![CI](https://github.com/QT-LabX/qtr/actions/workflows/ci.yml/badge.svg)](https://github.com/QT-LabX/qtr/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-dc2626.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-f97316.svg)](Cargo.toml)
-[![Version](https://img.shields.io/badge/Release-v0.7.1-ffffff.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Release-v0.9.1-ffffff.svg)](CHANGELOG.md)
 
 [Quickstart](#-quickstart-linux--fedora) • [Architecture](#-system-architecture) • [Access Ladder](#-4-level-access--safety-ladder) • [Slash Commands](#-interactive-slash-commands) • [Safety Model](#-safety-model) • [Contributing](CONTRIBUTING.md)
 
@@ -282,6 +282,14 @@ qtr run --config roadmap.toml --engine dual --lead-provider claude --dev-provide
 qtr report --out QTR-REPORT.md
 qtr diff --ref HEAD~1
 qtr rollback --ref HEAD~1 --execute
+
+# Phase 1–3 power & governance commands (dry-run by default where mutating)
+qtr doctor --fix                                     # reclaim confirmed-stale locks & repair corrupt prefs
+qtr completions bash                                 # bash | zsh | fish | powershell
+qtr policy init && qtr policy check                  # enforce qtr.policy.toml (paths, diff cap, commands, models)
+qtr audit verify && qtr audit tail                   # verify SHA-256 hash-chained audit.jsonl integrity
+qtr worktree create M01_auth                         # dry-run; add --execute for isolated .qtr-worktrees/M01_auth
+qtr pr                                               # dry-run Markdown preview; add --execute to run gh pr create
 
 # Explicit resume from a saved checkpoint (never auto-resumes after exit/timeout/Ctrl+C)
 qtr run --resume /path/to/checkpoint-<run_id>.json --execute

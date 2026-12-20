@@ -16,6 +16,10 @@ pub enum Command {
     Rollback,
     Update,
     Completions,
+    Audit,
+    Policy,
+    Worktree,
+    Pr,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +64,7 @@ pub struct CliArgs {
     pub no_color: bool,
     pub fix: bool,
     pub completion_shell: Option<String>,
+    pub sub_args: Vec<String>,
     pub version: bool,
     pub help: bool,
 }
@@ -107,6 +112,7 @@ impl Default for CliArgs {
             no_color: false,
             fix: false,
             completion_shell: None,
+            sub_args: Vec::new(),
             version: false,
             help: false,
         }
@@ -185,6 +191,19 @@ impl CliArgs {
                     explicit_subcommand = true;
                     if raw_args.first().is_some_and(|a| !a.starts_with('-')) {
                         out.completion_shell = Some(raw_args.remove(0));
+                    }
+                }
+                "audit" | "policy" | "worktree" | "pr" => {
+                    out.command = match first {
+                        "audit" => Command::Audit,
+                        "policy" => Command::Policy,
+                        "worktree" => Command::Worktree,
+                        _ => Command::Pr,
+                    };
+                    raw_args.remove(0);
+                    explicit_subcommand = true;
+                    while raw_args.first().is_some_and(|a| !a.starts_with('-')) {
+                        out.sub_args.push(raw_args.remove(0));
                     }
                 }
                 _ => {}
@@ -341,6 +360,10 @@ USAGE:
   qtr rollback [--worktree DIR] [--ref GIT_REF] [--execute]
   qtr update                              (check latest GitHub Release & show update commands)
   qtr completions <bash|zsh|fish|powershell>   (print a shell completion script)
+  qtr audit    [verify|tail] [--worktree DIR] [--state-dir DIR]
+  qtr policy   [check|init] [--worktree DIR]
+  qtr worktree [list|create <id>|remove <id>] [--worktree DIR] [--execute]
+  qtr pr       [--worktree DIR] [--state-dir DIR] [--execute]
   qtr --config <FILE> [OPTIONS]   (backward-compatible alias for `run`)
 
 DEFAULT BEHAVIOR:

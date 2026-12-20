@@ -139,6 +139,22 @@ pub fn changed_paths(worktree: &Path) -> Result<Vec<String>, RunnerError> {
     Ok(parse_porcelain_z(&status_out))
 }
 
+/// Returns total changed lines (insertions + deletions) across tracked changes vs `HEAD`.
+/// Binary files (`-`) are skipped; returns `None` if `git diff --numstat` fails.
+pub fn diff_line_count(worktree: &Path) -> Option<usize> {
+    let out = run_git(worktree, &["diff", "--numstat", "HEAD"]).ok()?;
+    let mut total = 0usize;
+    for line in out.lines() {
+        let mut cols = line.split_whitespace();
+        let added = cols.next()?.parse::<usize>().ok();
+        let deleted = cols.next()?.parse::<usize>().ok();
+        if let (Some(a), Some(d)) = (added, deleted) {
+            total = total.saturating_add(a).saturating_add(d);
+        }
+    }
+    Some(total)
+}
+
 pub fn collect_changes(
     worktree: &Path,
     starting_head: &str,

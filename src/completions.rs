@@ -13,6 +13,10 @@ const SUBCOMMANDS: &[&str] = &[
     "rollback",
     "update",
     "completions",
+    "audit",
+    "policy",
+    "worktree",
+    "pr",
 ];
 
 const FLAGS: &[&str] = &[
@@ -37,12 +41,14 @@ const FLAGS: &[&str] = &[
     "--dev-model",
     "--skill",
     "--ref",
+    "--target-ref",
     "--max-plan-turns",
     "--max-milestones",
     "--milestone",
     "--commit-accepted",
     "--no-codex",
     "--execute",
+    "--dry",
     "--dry-run",
     "--fix",
     "--resume",
@@ -178,5 +184,31 @@ mod tests {
         assert!(render("bash").unwrap().contains("complete -F _qtr qtr"));
         assert!(render("fish").unwrap().contains("-l fix"));
         assert!(render("tcsh").is_err());
+    }
+
+    #[test]
+    fn completions_stay_in_sync_with_cli_flags() {
+        let cli_src = include_str!("cli.rs");
+        let mut start = 0;
+        while let Some(pos) = cli_src[start..].find("\"--") {
+            let abs = start + pos + 1;
+            if let Some(end) = cli_src[abs..].find('"') {
+                let token = &cli_src[abs..abs + end];
+                if token.len() > 2
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && !token.ends_with('-')
+                {
+                    assert!(
+                        FLAGS.contains(&token),
+                        "flag {token} in cli.rs missing from completions.rs FLAGS"
+                    );
+                }
+                start = abs + end + 1;
+            } else {
+                break;
+            }
+        }
     }
 }

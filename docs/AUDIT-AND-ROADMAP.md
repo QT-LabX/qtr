@@ -34,7 +34,24 @@
 | C-07 MSRV | **Declared** `1.88` + CI job — **[unverified]**: 1.88 toolchain not installed locally |
 | F-17 completions | **Done** |
 | F-18 `doctor --fix` | **Done** (stale locks + corrupt prefs) |
-| B-01 first macOS/Windows CI run | **Pending** — needs a push |
+| B-01 first macOS/Windows CI run | **Partially verified** — `ubuntu-latest`, `macos-latest`, `MSRV (1.88)`, and `Security` (5/5) all green; `windows-latest` clippy green, `cargo test` fix (`src/detect.rs` path separators) ready in v0.8.0 |
+
+### Phase 2 status (v0.8.0)
+| ID | Status |
+| :--- | :--- |
+| B-04 / F-32 cross-platform tests | **Added** (`tests/cross_platform.rs`, bash-free pure Rust) — runs on all 3 OSes |
+| F-06 SBOM + build provenance | **Added** in `.github/workflows/release.yml` (CycloneDX SBOM + keyless Sigstore attestation) — **[unverified]** until next `v*` tag |
+| F-28 Homebrew / Scoop / Cargo | **Added** templates in `packaging/` (`homebrew/qtr.rb`, `scoop/qtr.json`, `README.md`) |
+| C-01 split `shell.rs` | **Started** — extracted `shell/help.rs`, `shell/models.rs`, `shell/memory_ui.rs` (zero behavior change) |
+
+### Phase 3 status (v0.9.0 / hardened in v0.9.1)
+| ID | Status |
+| :--- | :--- |
+| F-01 hash-chained audit log | **Hardened (v0.9.1)** (`src/audit.rs`, pure-Rust SHA-256, length-prefixed hash, fail-closed on corrupt log, `qtr audit verify/tail`, `doctor`, `workflow`) |
+| F-02 policy-as-code | **Hardened (v0.9.1)** (`src/policy.rs`, nested `.env` blocking, real `git diff --numstat` `max_diff_lines`, `require_checks`, `forbidden_commands`, all provider `allowed_models`) |
+| F-08 provider fail-over | **Hardened foundation (v0.9.1)** (`src/failover.rs`, strict HTTP 429 matching, Claude/Gemini/AGY audit logging; auto-retry swap loop remains follow-up) |
+| F-16 git worktree isolation | **Hardened (v0.9.1)** (`src/worktree.rs`, lossless `OsStr` args, `.gitignore` hint, empty-dir cleanup, dry-run by default, audited) |
+| F-24 GitHub PR integration | **Hardened (v0.9.1)** (`src/github_pr.rs`, defense-in-depth redaction, explicit `--head`, fails closed on broken audit chain) |
 
 ---
 
@@ -149,12 +166,15 @@ Phase 3  (power features)         F-02 policy-as-code, F-01 audit log, F-08 prov
 Phase 4  (differentiators)        F-14 TUI, F-22 MCP server, F-07 model router, F-10 code-aware memory, F-04 OS sandboxing
 ```
 
-## 5. Verification matrix (this pass)
+## 5. Verification matrix (v0.9.1)
 
 | Check | Result |
 | :--- | :--- |
-| `cargo fmt --check` | see CHANGELOG v0.6.4 |
-| `cargo clippy --all-targets -- -D warnings` | see CHANGELOG v0.6.4 |
-| `cargo test` | see CHANGELOG v0.6.4 |
-| macOS / Windows compile & test | **Not run locally** — will be verified by the 3-OS CI matrix on first push |
+| `cargo fmt --check` | **PASS** |
+| `cargo clippy --all-targets -- -D warnings` | **PASS (0 warnings)** |
+| `cargo test` | **114/114 PASS** (57 unit + 6 cross-platform + 51 Unix integration) |
+| `cargo build --release` | **PASS** (`qtr 0.9.1`) |
+| Config validation | **PASS** (`packaging/scoop/qtr.json` + 4 `.github/**/*.yml` valid) |
+| macOS / Windows `v0.9.1` compile & test | **Pending CI** — verified on push via 3-OS GitHub Actions matrix |
+| `release.yml` SBOM & Sigstore provenance | **Pending CI** — verified on `v0.9.1` tag push |
 | Live provider calls (`claude`, `gemini`) | Contract/mock-tested only; no real accounts used |

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cli::CliArgs;
-use crate::config::{CheckCommand, Config, DevProvider, EngineMode, MilestoneConfig};
+use crate::config::{CheckCommand, Config, DevProvider, EngineMode, LeadProvider, MilestoneConfig};
 use crate::engine::{LeadBackend, LeadEngine, LeadRequest};
 use crate::error::{RunnerError, StopKind};
 use crate::git::{
@@ -105,6 +105,72 @@ pub fn run(args: &CliArgs, cfg: &Config, ui: Ui) -> Result<RunOutcome, RunnerErr
         let cp = Checkpoint::new(run_id.clone(), worktree, snap.branch, snap.head_commit);
         (cp, false)
     };
+    let repo_policy = crate::policy::load_policy(worktree)?;
+    if let Some(ref pol) = repo_policy {
+        if let Some(v) = pol.check_commit_allowed(commit_accepted) {
+            return Err(RunnerError::new(StopKind::ConfigError, v.message));
+        }
+        let mut active_models: Vec<&str> = Vec::new();
+        match cfg.engine.mode {
+            EngineMode::Dual => match cfg.engine.lead_provider {
+                LeadProvider::Codex => {
+                    active_models.push(&cfg.codex.model);
+                    if args.complex_review
+                        && let Some(ref cm) = cfg.codex.complex_review_model
+                    {
+                        active_models.push(cm);
+                    }
+                }
+                LeadProvider::Agy => active_models.push(&cfg.agy_lead.model),
+                LeadProvider::Claude => {
+                    if let Some(ref cm) = cfg.claude.model {
+                        active_models.push(cm);
+                    }
+                }
+                LeadProvider::Gemini => {
+                    if let Some(ref gm) = cfg.gemini.model {
+                        active_models.push(gm);
+                    }
+                }
+            },
+            EngineMode::AgySolo => active_models.push(&cfg.agy_lead.model),
+            EngineMode::NoCodex => {}
+        }
+        match cfg.engine.dev_provider {
+            DevProvider::Agy => active_models.push(&cfg.agy.model),
+            DevProvider::Claude => {
+                if let Some(ref cm) = cfg.claude.model {
+                    active_models.push(cm);
+                }
+            }
+            DevProvider::Gemini => {
+                if let Some(ref gm) = cfg.gemini.model {
+                    active_models.push(gm);
+                }
+            }
+        }
+        for model in active_models {
+            if let Some(v) = pol.check_model(model) {
+                let _ = crate::audit::append_event(
+                    &cfg.state_dir,
+                    "policy_blocked",
+                    "qtr",
+                    &format!("rule={} {}", v.rule, v.message),
+                );
+                return Err(RunnerError::new(StopKind::ConfigError, v.message));
+            }
+        }
+    }
+    let _ = crate::audit::append_event(
+        &cfg.state_dir,
+        "run_started",
+        "qtr",
+        &format!(
+            "engine={} branch={expected_branch} max_milestones={max_milestones} policy={}",
+            cfg.engine.mode.as_str(),
+            repo_policy.is_some()
+        ),
+    );
     if args.show_quota || cfg.budgets.min_remaining_quota_pct.is_some() {
         let q = fetch_agy_quota(&cfg.agy.bin, worktree, Duration::from_secs(35));
         cp.telemetry.agy_quota = Some(q);
@@ -340,6 +406,22 @@ fn execute_loop(
 
         let mut committed_sha = None;
         if commit_accepted {
+            if let Some(pol) = crate::policy::load_policy(worktree)? {
+                let diff_lines = crate::git::diff_line_count(worktree);
+                let violations = pol.check_changes(&cp.changed_paths, diff_lines);
+                if let Some(first) = violations.first() {
+                    let _ = crate::audit::append_event(
+                        &cfg.state_dir,
+                        "policy_blocked",
+                        "qtr",
+                        &format!("rule={} {}", first.rule, first.message),
+                    );
+                    return Err(RunnerError::new(
+                        StopKind::OutOfScopeChange,
+                        first.message.clone(),
+                    ));
+                }
+            }
             ui.pipeline_track("commit");
             let m_title = cp
                 .milestone_id
@@ -349,6 +431,12 @@ fn execute_loop(
                 .unwrap_or("accepted milestone");
             let mid = accepted_mid.clone();
             let sha = commit_accepted_changes(worktree, &mid, m_title, &cp.changed_paths)?;
+            let _ = crate::audit::append_event(
+                &cfg.state_dir,
+                "milestone_committed",
+                "qtr",
+                &format!("milestone={mid} sha={sha}"),
+            );
             committed_sha = Some(sha.clone());
             cp.local_commits.push(LocalCommitRecord {
                 milestone_id: mid.clone(),
@@ -1158,6 +1246,40 @@ fn verify_git_and_checks(
         ),
     );
     enforce_allowed_paths(&report.changed_paths, &milestone.allowed_paths)?;
+    if let Some(pol) = crate::policy::load_policy(worktree)? {
+        let diff_lines = crate::git::diff_line_count(worktree);
+        if let Some(first) = pol.check_changes(&report.changed_paths, diff_lines).first() {
+            let _ = crate::audit::append_event(
+                &cfg.state_dir,
+                "policy_blocked",
+                "qtr",
+                &format!("rule={} {}", first.rule, first.message),
+            );
+            return Err(RunnerError::new(
+                StopKind::OutOfScopeChange,
+                first.message.clone(),
+            ));
+        }
+        if pol.require_checks && milestone.checks.is_empty() {
+            let msg = format!(
+                "milestone '{}' defines no checks, violating qtr.policy.toml require_checks=true",
+                milestone.id
+            );
+            let _ = crate::audit::append_event(&cfg.state_dir, "policy_blocked", "qtr", &msg);
+            return Err(RunnerError::new(StopKind::ConfigError, msg));
+        }
+        for chk in &milestone.checks {
+            if let Some(v) = pol.check_command(&chk.program, &chk.args) {
+                let _ = crate::audit::append_event(
+                    &cfg.state_dir,
+                    "policy_blocked",
+                    "qtr",
+                    &format!("rule={} {}", v.rule, v.message),
+                );
+                return Err(RunnerError::new(StopKind::ConfigError, v.message));
+            }
+        }
+    }
     ui.step_rust(
         "SCOPE CHECK",
         &format!(
@@ -1670,7 +1792,19 @@ fn invoke_agy(
                     out.elapsed.as_millis()
                 ),
             );
-            check_model_exit("Claude Code", &out)?;
+            check_model_exit("Claude Code", &out).map_err(|mut err| {
+                if let Some(reason) = crate::failover::classify_failover(&out.stdout, &out.stderr) {
+                    let _ = crate::audit::append_event(
+                        &cfg.state_dir,
+                        "failover_eligible",
+                        "claude-dev",
+                        reason.as_str(),
+                    );
+                    err.message
+                        .push_str(&format!(" [fail-over eligible: {}]", reason.as_str()));
+                }
+                err
+            })?;
             let parsed = extract_generic_cli_json_payload(&out.stdout, "Claude Code")?;
             cp.telemetry.add_agy_tokens(
                 parsed.tokens.input,
@@ -1710,7 +1844,19 @@ fn invoke_agy(
                     out.elapsed.as_millis()
                 ),
             );
-            check_model_exit("Gemini CLI", &out)?;
+            check_model_exit("Gemini CLI", &out).map_err(|mut err| {
+                if let Some(reason) = crate::failover::classify_failover(&out.stdout, &out.stderr) {
+                    let _ = crate::audit::append_event(
+                        &cfg.state_dir,
+                        "failover_eligible",
+                        "gemini-dev",
+                        reason.as_str(),
+                    );
+                    err.message
+                        .push_str(&format!(" [fail-over eligible: {}]", reason.as_str()));
+                }
+                err
+            })?;
             let parsed = extract_generic_cli_json_payload(&out.stdout, "Gemini CLI")?;
             cp.telemetry.add_agy_tokens(
                 parsed.tokens.input,
@@ -1761,7 +1907,19 @@ fn invoke_agy(
             out.elapsed.as_millis()
         ),
     );
-    check_model_exit("AGY", &out)?;
+    check_model_exit("AGY", &out).map_err(|mut err| {
+        if let Some(reason) = crate::failover::classify_failover(&out.stdout, &out.stderr) {
+            let _ = crate::audit::append_event(
+                &cfg.state_dir,
+                "failover_eligible",
+                "agy-dev",
+                reason.as_str(),
+            );
+            err.message
+                .push_str(&format!(" [fail-over eligible: {}]", reason.as_str()));
+        }
+        err
+    })?;
 
     let parsed = extract_agy_json_payload(&out.stdout).map_err(|e| {
         if e.kind == StopKind::PermissionDenied {

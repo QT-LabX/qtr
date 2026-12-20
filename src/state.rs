@@ -248,7 +248,11 @@ impl StateStore {
     }
 
     pub fn load_ledger(&self) -> MilestoneLedger {
-        let path = self.ledger_path();
+        Self::load_ledger_from(&self.dir)
+    }
+
+    pub fn load_ledger_from(state_dir: &Path) -> MilestoneLedger {
+        let path = state_dir.join("ledger.json");
         fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<MilestoneLedger>(&raw).ok())
